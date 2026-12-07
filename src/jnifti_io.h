@@ -35,8 +35,9 @@ This header declares the entry points used by siamize to read and write
 JNIfTI containers in place of (or alongside) classic NIfTI-1 files.
 A JNIfTI file wraps NIfTI-1/2 metadata plus voxel data in either a
 JData annotated JSON object (.jnii, text JSON) or a BJData binary
-JSON object (.bnii); the voxel payload is zlib-compressed inside an
-`_ArrayZipData_` field. See https://neurojson.org/jnifti for the spec.
+JSON object (.bnii); the voxel payload is compressed (slabelac for
+label maps, zlib for TPMs, or as --jdata says) inside an
+`_ArrayZipData_` field. Read and written with jdai (src/jdai/jdai.hpp). See https://neurojson.org/jnifti for the spec.
 *******************************************************************************/
 
 #ifndef SIAMIZE_JNIFTI_IO_H
@@ -52,8 +53,8 @@ namespace siam {
  * @brief Save a 3D uint8 labelmap as a JNIfTI container
  *
  * Reorients the canonical (Z, Y, X) labelmap back to the input file's
- * native voxel-axis order before serialization, zlib-compresses the
- * byte stream, and writes either a text-JSON (.jnii, base64-encoded
+ * native voxel-axis order before serialization, compresses it
+ * (slabelac unless --jdata zip= names another codec), and writes either a text-JSON (.jnii, base64-encoded
  * payload) or BJData binary (.bnii, raw-byte payload) container.
  *
  * When the class set is known (CUSTOM_N with num_classes == 18 = SIAM
@@ -126,8 +127,8 @@ void save_jnifti_tpm(const std::string& path,
  * @brief Load a JNIfTI file (.jnii or .bnii) into a canonical NiftiImage
  *
  * Parses either a JSON-text (.jnii) or BJData (.bnii) container,
- * decodes the `_ArrayZipData_` / `_ArrayData_` payload (zlib +
- * optionally base64) into a contiguous voxel buffer, then reorients
+ * decodes the `_ArrayZipData_` / `_ArrayData_` payload (any codec
+ * jdai has, optionally byte-shuffled or chunked) into a contiguous voxel buffer, then reorients
  * the volume into siamize's canonical (Z, Y, X) RAS orientation. The
  * returned NiftiImage is bit-compatible with what siam::load_nifti_ras()
  * produces so downstream code does not care which container fed it.

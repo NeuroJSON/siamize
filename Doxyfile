@@ -29,7 +29,7 @@ FILE_PATTERNS          = *.h \
 
 # Bundled third-party headers don't need their own doxygen pages. Skip them
 # so the output focuses on siamize's own source.
-EXCLUDE_PATTERNS       = */nlohmann/* \
+EXCLUDE_PATTERNS       = */jdai/* \
                          */zmat/*
 
 # ---- What to extract --------------------------------------------------------

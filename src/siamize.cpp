@@ -50,6 +50,7 @@ single-binary with no Python runtime.
 #include "siam_log.h"
 #include "nifti_io.h"
 #include "jnifti_io.h"
+#include "jdai_opt.h"
 #include "preprocess.h"
 #include "sliding.h"
 #include "engine.h"
@@ -754,13 +755,17 @@ void usage(const char* exe) {
                  "                      optimizer. Default off (arena enabled). Saves ~16 GB\n"
                  "                      peak RSS on the 18-class network but adds ~1.5x to\n"
                  "                      wall time; use only on RAM-constrained hosts.\n"
-                 "      --shuffle       enable JData _ArrayShuffle_=4 (byte-shuffle before\n"
-                 "                      zlib) on TPM .jnii/.bnii output. Default OFF for\n"
-                 "                      interop with readers that don't yet understand\n"
-                 "                      _ArrayShuffle_ (current jsonlab). When set, yields\n"
-                 "                      1.5-2.5x smaller TPM files at no decode cost for\n"
-                 "                      spec-compliant readers (siamize itself, future\n"
-                 "                      jsonlab).\n"
+                 "      --shuffle       enable JData _ArrayShuffle_ (byte-shuffle before\n"
+                 "                      zlib) on TPM .jnii/.bnii output (= --jdata\n"
+                 "                      shuffle=-1 for TPMs). Default OFF for interop with\n"
+                 "                      readers that don't yet understand _ArrayShuffle_\n"
+                 "                      (jsonlab 2.9.8). When set, yields 1.5-2.5x smaller\n"
+                 "                      TPM files at no decode cost for spec-compliant\n"
+                 "                      readers (siamize itself, jsonlab 2.9.9+, jdai).\n"
+                 "      --jdata 'key=val,...'  JData encoding of .jnii/.bnii output; keys:\n"
+                 "%s"
+                 "                      slabelac label maps need jsonlab 2.9.9+ or jdai;\n"
+                 "                      --jdata zip=zlib writes them as jsonlab 2.9.8 reads.\n"
                  "      --lowmem        force the full low-memory preset (--no-arena +\n"
                  "                      -t auto-cap=8 + --cudnn-max-workspace 0 +\n"
                  "                      --gpu-mem-limit 6G + -P 192x192x128). The -P\n"
@@ -877,7 +882,7 @@ void usage(const char* exe) {
                  "  # Mix shortcuts and explicit paths in --models:\n"
                  "  siamize -i input.nii.gz -o labels.nii.gz \\\n"
                  "          -M 0,2,/abs/path/fold_4_fp16.onnx\n",
-                 exe);
+                 exe, jdopt::help(std::string(24, ' ')).c_str());
 }
 
 }  // namespace
@@ -1222,6 +1227,15 @@ int main(int argc, char** argv) {
             cpu_arena_set = true;
         } else if (a == "--shuffle") {
             tpm_shuffle = true;
+        } else if (a == "--jdata") {
+            std::string s = need();
+
+            if (!jdopt::parse(jdopt::global(), s)) {
+                std::fprintf(stderr,
+                             "--jdata needs key=val settings: zip, level, thread, chunk, index, const,\n"
+                             "shuffle, min, align (got '%s')\n", s.c_str());
+                return 2;
+            }
         } else if (a == "--upsample") {
             upsample_mode = true;
         } else if (a == "--lowmem") {

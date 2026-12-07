@@ -22,15 +22,14 @@
 \brief   NIfTI-1 (.nii / .nii.gz) reader/writer implementation
 
 This translation unit reads and writes plain NIfTI-1 files without
-linking nifti_clib or a system zlib -- compression is the bundled
-zlibmt.h (mimamo's header-only zlib, multithreaded; it uses the system
-libz at run time when it can open one, its own deflate otherwise).
+linking nifti_clib or a system zlib -- compression is jdai's own
+block-parallel zlib/gzip (src/jdai/jdai.hpp, a single header).
 
 Strategy:
 
   - Read the whole file into memory.
-  - If gzipped (magic bytes 0x1F 0x8B), inflate it (zlibmt, on every
-    core) into a fresh buffer.
+  - If gzipped (magic bytes 0x1F 0x8B), inflate it (jdai, on several
+    cores) into a fresh buffer.
   - Parse the 348-byte `nifti_1_header` from the buffer directly.
   - Recover the affine, preferring `sform` when set and otherwise
     decoding `qform`'s quaternion. Derive the axis permutation and
@@ -38,7 +37,7 @@ Strategy:
     then copy the data into a contiguous float32 Volume via the
     typed copy_reorient_to_canonical templates.
   - For writes, build the on-disk image in memory (header + 4 byte
-    padding + data), gzip it (zlibmt, on every core) if the output path
+    padding + data), gzip it (jdai, on several cores) if the output path
     ends in `.gz`, then write the buffer to disk in a single I/O.
 
 The buffer-oriented strategy is deliberate: typical brain volumes
@@ -50,7 +49,7 @@ compression isn't worth the added complexity.
 #include "orient.h"
 #include "siam.h"
 
-#include "zlibmt.h"
+#include "jdai_opt.h"   // jdai: gzip, in parallel blocks
 
 #include <algorithm>
 #include <array>
@@ -209,26 +208,31 @@ bool ends_with(const std::string& s, const std::string& suffix) {
 
 /*******************************************************************************/
 /*! \fn    std::vector<uint8_t> gunzip(const uint8_t* in, size_t n)
-    \brief Inflate a gzipped buffer (zlibmt: in parallel where it can)
+    \brief Inflate a gzipped buffer (jdai: in parallel where it can)
 
     \param  in  gzip-encoded buffer (must start with magic 0x1F 0x8B)
     \param  n   number of bytes in \a in
     \return     decompressed payload bytes
 */
 std::vector<uint8_t> gunzip(const uint8_t* in, size_t n) {
-    return zlibmt::gzip_decompress(in, n);
+    jdopt::apply_threads();
+    return jdai::codec::gzip_decompress(in, n);
 }
 
 /*******************************************************************************/
 /*! \fn    std::vector<uint8_t> gzip_compress(const uint8_t* in, size_t n)
-    \brief Deflate a buffer into one gzip stream, on every core (zlibmt)
+    \brief Deflate a buffer into one gzip stream, in parallel blocks (jdai)
 
     \param  in  raw buffer to compress
     \param  n   number of bytes in \a in
     \return     gzip-encoded bytes
 */
 std::vector<uint8_t> gzip_compress(const uint8_t* in, size_t n) {
-    return zlibmt::gzip_compress(in, n);
+    const jdai::SaveOptions s = jdopt::save_options("gzip");   // (--jdata level= / thread=)
+    jdai::codec::ParallelOptions o;
+    o.level = s.jdata.level > 0 ? s.jdata.level : 6;
+    o.nthread = s.jdata.threads;
+    return jdai::codec::gzip_compress(in, n, o);
 }
 
 /* ============================================================================ */

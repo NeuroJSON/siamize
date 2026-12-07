@@ -649,11 +649,14 @@ Input format is inferred from the file extension; output format is
 selected via `-F/--format`:
 
 ```bash
-# Text-JSON JNIfTI labelmap (human-readable; zlib + base64 payload)
+# Text-JSON JNIfTI labelmap (human-readable; slabelac + base64 payload)
 build/siamize -i input.nii.gz -o labels.jnii -M 0 -F jnii
 
-# BJData binary JNIfTI labelmap (compact binary; zlib raw bytes)
+# BJData binary JNIfTI labelmap (compact binary; slabelac raw bytes)
 build/siamize -i input.nii.gz -o labels.bnii -M 0 -F bnii
+
+# the same, zlib-compressed for jsonlab 2.9.8 and other readers without slabelac
+build/siamize -i input.nii.gz -o labels.bnii -M 0 -F bnii --jdata zip=zlib
 
 # JNIfTI input (e.g. produced by jsonlab's savejd):
 build/siamize -i preproc.bnii -o labels.bnii -M 0 -F bnii
@@ -662,14 +665,26 @@ build/siamize -i preproc.bnii -o labels.bnii -M 0 -F bnii
 | `-F` | Output container | Payload | Notes |
 |---|---|---|---|
 | `nii` (default) | NIfTI-1 (`.nii`, gzipped if `.gz`) | raw bytes | Smallest for sparse uint8 labelmaps. |
-| `jnii` | JSON-text JNIfTI | zlib + base64 | Human-readable; pairs with `loadjd` / `jsonlab`. |
-| `bnii` | BJData binary JNIfTI | zlib (raw bytes) | Compact binary; pairs with the NeuroJSON ecosystem. |
+| `jnii` | JSON-text JNIfTI | labels: slabelac, TPM: zlib; base64 | Human-readable; pairs with `loadjd` / `jsonlab`. |
+| `bnii` | BJData binary JNIfTI | labels: slabelac, TPM: zlib (raw bytes) | Compact binary; pairs with the NeuroJSON ecosystem. |
 
-For label volumes specifically, `.nii.gz` is usually the tightest on
-disk — raw gzip already exploits per-voxel value redundancy
-efficiently. JNIfTI's value here is interoperability with JSON / JData
-tooling (jsonlab, `jdataencode` / `jdatadecode`, browser-based viewers,
-the NeuroJSON database), not raw compression. Voxel-identical
+Label maps are compressed with **slabelac**, jdai's lossless coder for
+label volumes (3-D neighbour contexts and rANS): on `sub-01_T1w` the
+`.bnii` labelmap is 119 KB, against 354 KB with zlib and 288 KB as
+`.nii.gz`. A label map is stored in 64 × 64 × 64 tiles (`_ArrayChunks_`,
+`--jdata chunk=auto`, the default with slabelac; ~3 % larger than one
+stream), which readers decode on several threads (5 ms instead of 32 ms
+on 8 threads; `--jdata chunk=0` writes one stream). Reading slabelac
+needs jsonlab 2.9.9 or later, or
+[jdai](https://github.com/NeuroJSON/jdai) (C++, Python, MATLAB/Octave);
+`--jdata zip=zlib` writes zlib payloads, which jsonlab 2.9.8 reads.
+
+`--jdata 'key=val,...'` sets the JData encoding of the JNIfTI output:
+`zip=` (zlib, gzip, lz4, lz4hc, slabelac, labelac, base64, none),
+`level=`, `thread=`, `chunk=` (`auto` or a tile shape such as
+`64x64x64`: N-D tiles, read region by region), `index=1` (the tiles'
+byte offsets), `const=1`, `shuffle=`, `min=` and `align=`; see
+`siamize --help`. Voxel-identical
 round-tripping has been verified for `.nii.gz` ↔ `.jnii` ↔ `.bnii`
 inputs on the bundled `sub-01_T1w.nii.gz` (100 % agreement, 5-fold
 ensemble).
@@ -690,12 +705,12 @@ header extension (ecode 6), with intent NIFTI_INTENT_LABEL.
 
 For TPM output (`--tpm`) on the `.jnii` / `.bnii` path, opt into
 byte-shuffle compression with `--shuffle`. The flag wraps the
-fp32 payload with a JData `_ArrayShuffle_=4` annotation
-(blosc2-style per-byte plane regrouping before zlib), giving
-1.5-2.5× smaller files at no decode cost on JData-spec-compliant
-readers (siamize itself; future jsonlab versions). Default OFF for
-interop with current jsonlab, which doesn't yet implement the
-unshuffle.
+payload with a JData `_ArrayShuffle_` annotation (the element size:
+4 for fp32, 2 for uint16; blosc2-style per-byte plane regrouping
+before zlib), giving 1.5-2.5× smaller fp32 files at no decode cost on
+JData-spec-compliant readers (siamize itself, jsonlab 2.9.9+, jdai).
+Default OFF for interop with jsonlab 2.9.8, which doesn't implement
+the unshuffle.
 
 ### 4. Regression test (optional)
 
@@ -1240,29 +1255,21 @@ the published SIAM v0.3 weights without modification.
 
 ### Bundled third-party code
 
-- **[mimamo](https://github.com/fangq/mimamo)** by Qianqian Fang — its
-  header-only `mmm_zlib.hpp` and `mmm_base64.hpp` (BSD-3-Clause, vendored
-  unchanged in `src/mimamo/`, used through `src/zlibmt.h`) provide all
-  zlib, gzip and base64 work: `.nii.gz` and the JNIfTI payloads. It
-  compresses with **zlibmt** — 4 MiB blocks deflated on every core and joined
-  into one standard zlib / gzip stream any reader inflates, its bytes
-  independent of the thread count — and inflates in parallel too. The system
-  zlib is opened at run time when present (nothing is linked);
-  `ZLIBMT_THREADS` and `ZLIBMT_LEVEL` (default: every core, level 6)
-  override. This replaced the earlier zmat / miniz single-header, whose
-  zlibmt construction it shares.
-- **[nlohmann/json](https://github.com/NeuroJSON/json)** (NeuroJSON
-  fork) — the single-header `src/nlohmann/json.hpp` provides the
-  JSON / BJData parser and serializer used for `.jnii` / `.bnii` I/O.
-  MIT-licensed. The NeuroJSON fork extends upstream nlohmann/json with
-  BJData Draft 4 SOA (structure-of-arrays) support; the JData
-  annotated-array spec (`_ArrayType_`, `_ArrayZipData_`, etc.) is
-  implemented by `src/jnifti_io.cpp` on top of it. The header is
-  vendored from the **[umcx](https://github.com/fangq/umcx)** project
-  by Qianqian Fang — a single-source OpenMP / OpenACC Monte Carlo
-  photon simulator — where the same header serves the same JData /
-  BJData container role; keeping a single vendored copy across
-  NeuroJSON-family C/C++ tools (umcx, siamize, …) avoids divergence.
+- **[jdai](https://github.com/NeuroJSON/jdai)** by Qianqian Fang — the
+  single header `src/jdai/jdai.hpp` (BSD-3-Clause; generated by jdai's
+  `tools/amalgamate.py --codecs lz4,labelac`, compiled once in
+  `src/jdai/jdai_impl.cpp`) reads and writes JSON and BJData, encodes and
+  decodes the JData annotations (N-D arrays, compression, byte shuffle,
+  chunks) and provides every codec: zlib and gzip (its own block-parallel
+  deflate and inflate: one standard stream any reader inflates, its bytes
+  independent of the thread count), lz4 / lz4hc, labelac / slabelac and
+  base64 — for `.nii.gz`, the downloaded weights and the JNIfTI payloads.
+  `src/jdai_opt.h` maps `--jdata` to its settings; `ZLIBMT_THREADS` and
+  `ZLIBMT_LEVEL` still set the default thread count and level. It replaced
+  nlohmann/json and mimamo's zlib / base64 (which had replaced zmat / miniz).
+  The header carries Ryu (Apache-2.0 / Boost), fast_float (Apache-2.0 / MIT /
+  Boost), DLPack (Apache-2.0) and LZ4 (BSD-2-Clause); their notices are at
+  the top of the header.
 
 ### Standards implemented
 
@@ -1273,8 +1280,8 @@ the published SIAM v0.3 weights without modification.
   underlying [JData](https://neurojson.org/jdata) annotated-array
   encoding (`_ArrayType_`, `_ArraySize_`, `_ArrayZipData_`, …) and
   [BJData](https://neurojson.org/bjdata) binary container are
-  implemented in `src/jnifti_io.cpp` on top of the vendored
-  nlohmann/json header described above.
+  implemented by the bundled jdai library described above
+  (`src/jnifti_io.cpp` builds the JNIfTI objects).
 
 - **[JGIFTI specification](https://github.com/NeuroJSON/jgifti)** by
   Qianqian Fang — defines the JSON encoding of GIFTI surface and

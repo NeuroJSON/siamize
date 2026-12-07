@@ -24,7 +24,7 @@
 When the user does not supply a local `.onnx` weight path, this
 module shells out to the system `curl` to fetch the requested fold
 from NeuroJSON's CGI endpoint. The downloaded `.onnx.gz` is
-inflated in memory by zlibmt.h (mimamo's header-only zlib), so the
+inflated in memory by jdai's gzip (src/jdai/jdai.hpp), so the
 binary links no zlib.
 
 The cache directory and the base URL are environment-overridable
@@ -35,7 +35,7 @@ and offline / proxied installations.
 #include "weights.h"
 #include "siam_log.h"
 
-#include "zlibmt.h"
+#include "jdai/jdai.hpp"   // gzip
 
 #include <cstdint>
 #include <cstdio>
@@ -165,14 +165,14 @@ void write_file_bytes(const std::string& path, const uint8_t* data, size_t n) {
 
 /*******************************************************************************/
 /*! \fn    std::vector<uint8_t> gunzip(const uint8_t* in, size_t n)
-    \brief Inflate an in-memory gzip blob (zlibmt)
+    \brief Inflate an in-memory gzip blob (jdai)
 
     \param  in  gzip-encoded buffer (must start with magic 0x1F 0x8B)
     \param  n   number of bytes in \a in
     \return     decompressed bytes
 */
 std::vector<uint8_t> gunzip(const uint8_t* in, size_t n) {
-    return zlibmt::gzip_decompress(in, n);
+    return jdai::codec::gzip_decompress(in, n);
 }
 
 }  // anonymous namespace
@@ -266,7 +266,7 @@ std::string default_weights_url(WeightVariant variant) {
     basename is already in the cache; (3) `curl`-download the weight
     from NeuroJSON (trying `<basename>.gz` first, falling back to
     `<basename>` raw) into the cache. The gzipped path is decompressed
-    in-memory via zlibmt.h so we don't depend on `gunzip`
+    in-memory via jdai so we don't depend on `gunzip`
     being on PATH.
 
     \param  spec     fold spec (filename, digit shortcut, or full path)
@@ -344,7 +344,7 @@ std::string resolve_model_path(const std::string& spec, bool verbose,
     }
 
     // 3. Download from default URL into the cache dir. Try the .gz form
-    //    first; decompress via zlibmt.h (no external tool).
+    //    first; decompress via jdai (no external tool).
     //    Fall back to the raw uncompressed URL if the .gz form 404s.
     fs::create_directories(cache, ec);
     std::string url_base = default_weights_url(variant);
