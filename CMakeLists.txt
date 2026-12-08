@@ -641,6 +641,11 @@ if(SIAMIZE_BUILD_MATLAB_MEX)
             OUTPUT_NAME siamex
         )
         target_link_libraries(siamize_mex Threads::Threads ${CMAKE_DL_LIBS})   # (jdai: threads; plain signature, as matlab_add_mex)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            # no GLIBCXX_3.4.30 references, which MATLAB's libstdc++ lacks
+            target_compile_options(siamize_mex PRIVATE
+                "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/src/mex_glibcxx_compat.h")
+        endif()
         # Drop the .mex* next to matlab/siamize.m so the wrapper finds it
         # without a manual addpath. siamize.m's auto-addpath block looks
         # in `here = fileparts(mfilename('fullpath'))` and only adds the
@@ -877,6 +882,9 @@ if(SIAMIZE_BUILD_OCTAVE_MEX)
         # MATLAB MEX target above, but via CXXFLAGS since mkoctfile does
         # not honor target_compile_definitions.
         set(_oct_cxxflags "-std=c++17 -O2 -fPIC -DMATLAB_MEX_FILE -DJDAI_API= -DLZ4LIB_VISIBILITY=")
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")   # as the MATLAB MEX (src/mex_glibcxx_compat.h)
+            set(_oct_cxxflags "${_oct_cxxflags} -include ${CMAKE_CURRENT_SOURCE_DIR}/src/mex_glibcxx_compat.h")
+        endif()
         if(SIAMIZE_BACKEND STREQUAL "ort")
             set(_oct_cxxflags "${_oct_cxxflags} -DSIAMIZE_HAS_ORT")
             if(SIAMIZE_GPU STREQUAL "cuda" OR SIAMIZE_GPU STREQUAL "tensorrt")
