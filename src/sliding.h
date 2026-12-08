@@ -40,6 +40,7 @@ caching, and accumulated multi-fold logit averaging.
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace siam {
@@ -164,6 +165,18 @@ struct GpuPostLabels {
 };
 
 /**
+ * @brief Build engines ahead of time, in this order, in one background thread
+ *
+ * A later sliding_window() on one device takes the engine of a (model path,
+ * patch) pair from here instead of building it, waiting for it if needed. The
+ * SIAM v0.4 cascade builds its second-stage engine while the first stage runs;
+ * both stay in device memory meanwhile.
+ */
+void prefetch_engines(const std::vector<std::pair<std::string, std::array<int64_t, 3>>>& items,
+                      int intra_threads, const std::string& device, const EngineTuning& tuning,
+                      bool verbose);
+
+/**
  * @brief Run sliding-window inference over a canonical volume
  *
  * Runs each .onnx file in \a model_paths over a regular grid of
@@ -196,6 +209,12 @@ struct GpuPostLabels {
  *                          engine supports it (one fold, one device): on
  *                          success gpu_post->done is set and the returned
  *                          logits are empty; null = always return logits
+ * @param  prev_labels      cascade stage: the previous stage's label map on the
+ *                          grid of \a data (Z*Y*X, row-major); each tile then
+ *                          carries 1 + prev_nlabels channels, the image and
+ *                          the one-hot labels 1..prev_nlabels (nnU-Net's
+ *                          cascade input). null = image only
+ * @param  prev_nlabels     foreground labels in \a prev_labels
  * @return                logits at the same grid as \a data
  */
 LogitsVolume sliding_window(const Volume& data,
@@ -210,7 +229,35 @@ LogitsVolume sliding_window(const Volume& data,
                             const EngineTuning& engine_tuning = {},
                             const std::vector<EngineTuning>& device_tunings = {},
                             const std::vector<float>& workload = {},
-                            GpuPostLabels* gpu_post = nullptr);
+                            GpuPostLabels* gpu_post = nullptr,
+                            const std::vector<uint8_t>* prev_labels = nullptr,
+                            int prev_nlabels = 0);
+
+/**
+ * @brief nnU-Net's resize_segmentation (order 1): a label map on another grid
+ *
+ * Each label's indicator resampled linearly (half-pixel centers, edge
+ * clamped), the voxels where it reaches 0.5 take the label, larger labels
+ * last; 0 elsewhere. How the SIAM v0.4 cascade brings its first-stage labels
+ * to the second stage's grid.
+ */
+std::vector<uint8_t> resize_labels(const std::vector<uint8_t>& lab, std::array<int64_t, 3> in,
+                                   std::array<int64_t, 3> out);
+
+/**
+ * @brief SIAM v0.4 cascade, first (1 mm) stage: its labels on the cropped grid
+ *
+ * Resamples the cropped, z-scored input to \a spacing, runs \a models and
+ * returns the argmax on the cropped input grid (logits resampled linearly
+ * first, as nnU-Net exports the first stage).
+ */
+std::vector<uint8_t> cascade_first_stage(const Volume& cropped, std::array<float, 3> spacing_zyx, float spacing,
+                                         const std::vector<std::string>& models, std::array<int64_t, 3> patch,
+                                         int64_t num_classes, int threads, float step_ratio, bool verbose,
+                                         const std::string& device, const std::string& trt_cache_dir,
+                                         const EngineTuning& engine_tuning,
+                                         const std::vector<EngineTuning>& device_tunings,
+                                         const std::vector<float>& workload);
 
 }  // namespace siam
 

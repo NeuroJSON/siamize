@@ -354,6 +354,12 @@ struct Opts {
                                                             --parcel-merge) */
     std::string parcel;                                /**< "dk": the DK map as the 3rd output (CLI --parcel) */
     std::string parcel_weights;                        /**< other DKatlas weights (CLI --parcel-weights) */
+    int   siam = 3;                                    /**< opts.siam: model generation, 3 = SIAM v0.3,
+                                                            4 = v0.4 (the CLI's --siam 0.4) */
+    bool  lowres = false;                              /**< opts.lowres: v0.4's 1 mm first stage only */
+    std::vector<std::string> models_lowres;            /**< opts.models_lowres: v0.4 first-stage files */
+    std::array<int64_t, 3> patch1 = {224, 192, 160};   /**< v0.4 first-stage patch */
+    bool  spacing_set = false, classes_set = false;
     bool  lowmem = false;                              /**< true -> force the lowmem preset
                                                             (smaller patch, no arena, smaller
                                                             thread cap, tight VRAM knobs).
@@ -422,9 +428,30 @@ void read_opts(const mxArray* a, Opts& o) {
 
     if ((f = mxGetField(a, 0, "spacing"))  && !mxIsEmpty(f)) {
         o.spacing = static_cast<float>(mxGetScalar(f));
+        o.spacing_set = true;
+    }
+
+    if ((f = mxGetField(a, 0, "siam")) && !mxIsEmpty(f)) {
+        double v = mxIsChar(f) ? std::atof(mx_to_string(f).c_str() + (mx_to_string(f)[0] == 'v')) : mxGetScalar(f);
+        if (std::fabs(v - 0.3) < 1e-6 || v == 3) {
+            o.siam = 3;
+        } else if (std::fabs(v - 0.4) < 1e-6 || v == 4) {
+            o.siam = 4;
+        } else {
+            die("siamize:opts", "opts.siam must be 0.3 or 0.4");
+        }
+    }
+
+    if ((f = mxGetField(a, 0, "lowres")) && !mxIsEmpty(f)) {
+        o.lowres = mxGetScalar(f) != 0.0;
+    }
+
+    if ((f = mxGetField(a, 0, "models_lowres")) && !mxIsEmpty(f)) {
+        o.models_lowres = read_models(f);
     }
 
     if ((f = mxGetField(a, 0, "classes"))  && !mxIsEmpty(f)) {
+        o.classes_set = true;
         // Accept either a numeric scalar (e.g. opts.classes = 18) or
         // the string 'spm' (opts.classes = 'spm') for the SIAM 18 ->
         // SPM 6 remap. Mirrors the CLI's --classes N|spm.
@@ -784,6 +811,28 @@ void mexFunction(int nlhs, mxArray* plhs[], int nrhs, const mxArray* prhs[]) {
         // matching the CLI behavior. resolve_model_path then either uses
         // an existing local file, hits the shared cache, or curls the
         // weight in from the default URL.
+        // SIAM v0.4: 9 classes, a 1 mm first stage and a 0.5 mm cascade stage
+        // (opts.lowres: the first only); defaults as the CLI's --siam 0.4
+        if (opts.siam == 4) {
+            if (!opts.classes_set || opts.class_set == siam::ClassSet::SPM) {
+                opts.classes = 9;
+            }
+            if (!opts.classes_set) {
+                opts.classes_out = 9;
+            }
+            if (!opts.patch_set) {
+                opts.patch = opts.lowres ? opts.patch1 : std::array<int64_t, 3> {192, 192, 192};
+            } else if (opts.lowres) {
+                opts.patch1 = opts.patch;
+            }
+            if (!opts.spacing_set) {
+                opts.spacing = opts.lowres ? 1.0f : 0.5f;
+            }
+            if (!opts.lowres && opts.models_lowres.empty()) {
+                die("siamize:opts", "opts.siam = 0.4 needs opts.models_lowres (siamize.m sets it)");
+            }
+        }
+
         if (models.empty()) {
 #ifdef SIAMIZE_HAS_MNN
             models.push_back("fold_0_fp16.mnn");
@@ -816,6 +865,10 @@ void mexFunction(int nlhs, mxArray* plhs[], int nrhs, const mxArray* prhs[]) {
 #endif
 
         for (auto& m : models) {
+            m = siam::resolve_model_path(m, opts.verbose, weight_variant_mex);
+        }
+
+        for (auto& m : opts.models_lowres) {
             m = siam::resolve_model_path(m, opts.verbose, weight_variant_mex);
         }
 
@@ -916,7 +969,17 @@ void mexFunction(int nlhs, mxArray* plhs[], int nrhs, const mxArray* prhs[]) {
                                          && avail_vram_mb_l > 0
                                          && avail_vram_mb_l < 8 * 1024;
 
-            if (patch_shrink_allowed && !opts.patch_set
+            if (opts.siam == 4) {
+                // as the CLI: v0.4's patches fit an 8 GB GPU, smaller ones cost
+                // accuracy; only a small GPU or a RAM-tight CPU run shrinks them
+                const bool gpu_small = gpu_active && avail_vram_mb_l > 0 && avail_vram_mb_l < 7 * 1024;
+                const bool gpu_tiny  = gpu_active && avail_vram_mb_l > 0 && avail_vram_mb_l < 5 * 1024;
+                if (patch_shrink_allowed && !opts.patch_set && gpu_tiny) {
+                    opts.patch = opts.patch1 = {128, 128, 96};
+                } else if (patch_shrink_allowed && !opts.patch_set && (gpu_small || (!gpu_active && ram_tight))) {
+                    opts.patch = opts.patch1 = {160, 160, 128};
+                }
+            } else if (patch_shrink_allowed && !opts.patch_set
                     && (ram_tight || vram_tight)) {
                 if (vram_very_tight) {
                     opts.patch = {128, 128, 96};
@@ -1091,13 +1154,29 @@ void mexFunction(int nlhs, mxArray* plhs[], int nrhs, const mxArray* prhs[]) {
 
         siam::Volume resampled = siam::resample_cubic(
                                      crop.cropped, new_shape[0], new_shape[1], new_shape[2]);
+
+        // v0.4 cascade: the first stage, its labels on the final grid as the
+        // second stage's extra input channels (as the CLI)
+        std::vector<uint8_t> prev_labels;
+        const bool cascade = opts.siam == 4 && !opts.lowres;
+
+        if (cascade) {
+            const std::array<int64_t, 3> cdim = {crop.cropped.shape[0], crop.cropped.shape[1], crop.cropped.shape[2]};
+            std::vector<uint8_t> lab1 = siam::cascade_first_stage(
+                                            crop.cropped, spacing_zyx_in, 1.0f, opts.models_lowres, opts.patch1,
+                                            opts.classes, opts.threads, opts.step, opts.verbose, opts.device,
+                                            opts.trt_cache, opts.engine_tuning, opts.device_tunings, opts.workload);
+            prev_labels = siam::resize_labels(lab1, cdim, new_shape);
+        }
         crop.cropped = siam::Volume{};
 
         siam::LogitsVolume logits = siam::sliding_window(
                                         resampled, models, opts.patch, opts.classes,
                                         opts.threads, opts.step, opts.verbose,
                                         opts.device, opts.trt_cache, opts.engine_tuning,
-                                        opts.device_tunings, opts.workload);
+                                        opts.device_tunings, opts.workload, nullptr,
+                                        cascade ? &prev_labels : nullptr,
+                                        cascade ? static_cast<int>(opts.classes - 1) : 0);
         resampled = siam::Volume{};
 
         const int64_t cZ = crop.bbox[0][1] - crop.bbox[0][0];
@@ -1219,7 +1298,7 @@ void mexFunction(int nlhs, mxArray* plhs[], int nrhs, const mxArray* prhs[]) {
                         float spm_bin[siam::SPM6_NUM_CLASSES] = {0, 0, 0, 0, 0, 0};
 
                         for (int64_t c = 0; c < opts.classes; ++c) {
-                            spm_bin[siam::SIAM18_TO_SPM6[c]] += logits.channel_ptr(c)[i];
+                            spm_bin[siam::spm6_map(opts.classes)[c]] += logits.channel_ptr(c)[i];
                         }
 
                         for (int64_t b = 0; b < siam::SPM6_NUM_CLASSES; ++b) {
@@ -1318,7 +1397,7 @@ void mexFunction(int nlhs, mxArray* plhs[], int nrhs, const mxArray* prhs[]) {
                                 float bin[siam::SPM6_NUM_CLASSES] = {0, 0, 0, 0, 0, 0};
 
                                 for (int64_t c = 0; c < opts.classes; ++c) {
-                                    bin[siam::SIAM18_TO_SPM6[c]] +=
+                                    bin[siam::spm6_map(opts.classes)[c]] +=
                                         std::exp(logits.channel_ptr(c)[i_net] - M);
                                 }
 
@@ -1440,7 +1519,7 @@ void mexFunction(int nlhs, mxArray* plhs[], int nrhs, const mxArray* prhs[]) {
                     float spm_bin[siam::SPM6_NUM_CLASSES] = {0, 0, 0, 0, 0, 0};
 
                     for (int64_t c = 0; c < opts.classes; ++c) {
-                        spm_bin[siam::SIAM18_TO_SPM6[c]] += logits_back.channel_ptr(c)[i];
+                        spm_bin[siam::spm6_map(opts.classes)[c]] += logits_back.channel_ptr(c)[i];
                     }
 
                     for (int64_t b = 0; b < siam::SPM6_NUM_CLASSES; ++b) {
@@ -1539,7 +1618,7 @@ void mexFunction(int nlhs, mxArray* plhs[], int nrhs, const mxArray* prhs[]) {
                             float bin[siam::SPM6_NUM_CLASSES] = {0, 0, 0, 0, 0, 0};
 
                             for (int64_t c = 0; c < opts.classes; ++c) {
-                                bin[siam::SIAM18_TO_SPM6[c]] +=
+                                bin[siam::spm6_map(opts.classes)[c]] +=
                                     std::exp(logits_back.channel_ptr(c)[i] - M);
                             }
 

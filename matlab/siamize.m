@@ -345,6 +345,38 @@ if ~iscellstr(models)
     error('siamize:models', 'models must resolve to a cellstr');
 end
 
+% SIAM v0.4 (opts.siam = 0.4): one file per stage and fold,
+% v04_cascade_fold_<N>* (final stage) and v04_lowres_fold_<N>* (first stage,
+% passed to the MEX as opts.models_lowres); opts.lowres = 1 runs the 1 mm
+% first stage only. Bare fold_<N>* names (the digit shortcuts) are renamed.
+siamv = jsonopt('siam', 0.3, opts);
+if ischar(siamv)
+    siamv = str2double(regexprep(siamv, '^v', ''));
+end
+if siamv == 4 || abs(siamv - 0.4) < 1e-6
+    lowres = logical(jsonopt('lowres', false, opts));
+    lowmodels = cell(size(models));
+    for k = 1:numel(models)
+        [d, b, e] = fileparts(models{k});
+        if strncmp(b, 'fold_', 5)
+            b = ['v04_cascade_', b];
+        end
+        lowmodels{k} = fullfile(d, [strrep(b, 'v04_cascade_', 'v04_lowres_'), e]);
+        if lowres
+            models{k} = lowmodels{k};
+        else
+            models{k} = fullfile(d, [b, e]);
+        end
+    end
+    opts.siam = 0.4;
+    if ~lowres
+        opts.models_lowres = cell(size(lowmodels));
+        for k = 1:numel(lowmodels)
+            opts.models_lowres{k} = siamize_resolve_model_(lowmodels{k}, opts, bk);
+        end
+    end
+end
+
 resolved = cell(size(models));
 for k = 1:numel(models)
     resolved{k} = siamize_resolve_model_(models{k}, opts, bk);
@@ -805,7 +837,11 @@ end
 % folds (MNN). Mirrors weights.cpp's default_weights_url().
 urlbase = getenv('SIAMIZE_WEIGHTS_BASE_URL');
 if isempty(urlbase)
-    urlbase = ['https://neurojson.org/io/stat.cgi?action=get&db=siam_v03', ...
+    db = 'siam_v03';
+    if strncmp(basename, 'v04_', 4)      % SIAM v0.4 files: their own database
+        db = 'siam_v04';
+    end
+    urlbase = ['https://neurojson.org/io/stat.cgi?action=get&db=', db, ...
                '&doc=', bk.url_doc, '&file='];
 end
 

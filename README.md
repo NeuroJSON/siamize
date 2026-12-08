@@ -421,7 +421,14 @@ What `scripts/fetch_mnn.sh` does:
 
 1. Downloads source archive from
    [NeuroJSON/MNN](https://github.com/NeuroJSON/MNN). Relevant refs:
-   - **`v3.5-gpu-opt4` (default)** — `v3.5-gpu-opt3` plus fp16-stored
+   - **`v3.5-gpu-opt5` (default)** — `v3.5-gpu-opt4` plus a native
+     InstanceNorm (CPU and OpenCL; converter flag
+     `MNN_INSTANCENORM_NATIVE=1`, with a fused LeakyReLU) and tensor-core
+     Conv3D for 9 input channels and for the NCHW network input, which the
+     SIAM v0.4 `v04_*_fp16.mnn` weights need; also the 1x1 / sparse
+     convolution and attention work of the fork's `pz-fast-weight-pack`
+     branch. v0.3 output is unchanged (0 voxels).
+   - **`v3.5-gpu-opt4`** — `v3.5-gpu-opt3` plus fp16-stored
      Conv3D / ConvTranspose3D weights (`Convolution3D.quanParameter`,
      read by every backend), which the default `fold_<N>_fp16.mnn`
      weights need; older refs can only load `fold_<N>_fp32.mnn`.
@@ -466,7 +473,7 @@ What `scripts/fetch_mnn.sh` does:
 
 First run takes ~15-20 min for the MNN compile; subsequent runs are
 cached at `third_party/mnn-build/`. Override the ref by passing
-`MNN_REF=<branch|tag|sha>` (default `v3.5-gpu-opt4`); e.g.
+`MNN_REF=<branch|tag|sha>` (default `v3.5-gpu-opt5`); e.g.
 `MNN_REF=v3.5-int64fix` for the minimal int64-only subset.
 
 For a self-contained binary with no `libMNN.so` to ship next to it,
@@ -534,6 +541,7 @@ MNN-relevant environment variables:
 | `MNN_VK_CONV3D_WTILE` / `_HTILE` / `_OCTILE` / `_LX` / `_LY` / `_LZ` | per layer size | Vulkan Conv3D tiling: output voxels along W and H and output-channel blocks per invocation, and the work-group shape (`MNN_VK_CONV3D_LOCAL` is an alias of `_LX`). Defaults, tuned on an RTX 5090: 2x1 voxels in 16x1x8 groups for >= 64k output voxels, 2x2 in 8x2x8 down to 8k, 1x1 in 8x4x4 below. Setting a variable overrides it for every layer; `tools/mnn_probe/layercheck.cpp` times alternatives. |
 | `MNN_CONV3D_TC` | `0` | OpenCL: don't use the NVIDIA tensor-core Conv3D (`conv_3d_tc_buf.cl`, sm_70+, default on); use the fp32 kernels. |
 | `SIAMIZE_GPU_POST` | `0` | MNN OpenCL: keep the label post-processing (normalize, back-resample, argmax) on the CPU. By default, for label output from one fold on one GPU, it runs on the GPU from the device-side logits accumulator and only one byte per voxel is read back (RTX 5090: 8.9 -> 5.7 s, peak RAM 3.1 -> 1.4 GB, identical labels). |
+| `SIAMIZE_ENGINE_PREFETCH` | `0` | MNN: don't build the engines ahead. By default the first engine is built in the background while the input loads, and with >= 20 GB of VRAM each later one (other folds, the v0.4 cascade's second stage) while the previous one runs; `0` keeps only the model-parse prefetch. |
 | `SIAMIZE_PHASE` | `1` | Print per-phase timings (input load, preprocessing, model load, tiles, post-processing, save) and the engine's setup times. |
 | `MNN_CONV3D_LEGACY` | `1` | OpenCL: use the original `conv_3d_buf_nc4dhw4` / `_t22` Conv3D kernels instead of `conv_3d_buf_opt` (A/B comparison). |
 | `MNN_LAYERNORM_NOSPLIT` | `1` | OpenCL and Vulkan: keep the one-work-group-per-row LayerNorm kernels instead of the split-row path used for rows of >= 64k values. |
@@ -711,6 +719,73 @@ before zlib), giving 1.5-2.5× smaller fp32 files at no decode cost on
 JData-spec-compliant readers (siamize itself, jsonlab 2.9.9+, jdai).
 Default OFF for interop with jsonlab 2.9.8, which doesn't implement
 the unshuffle.
+
+### SIAM v0.4 (`--siam 0.4`)
+
+[SIAM v0.4](https://huggingface.co/RomainValabregue/siam-model-v04) replaces
+v0.3's single 0.75 mm network with an nnU-Net cascade of the tissue model
+(`Dataset782_Ano4DS_vAllen_nolesP2`): a **1 mm first stage** (`3d_lowres`, patch
+224x192x160) and a **0.5 mm second stage** (`3d_cascade_fullres`, patch
+192x192x192) whose input is the image plus the first stage's labels, one-hot.
+Both are 6-stage ResEnc U-Nets (features 32..320, 102M parameters per fold).
+v0.4 has **9 tissue classes** instead of 18:
+
+| v0.4 label | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|---|
+| class | background | GM | Thal | deep_nuclei | WM | Cereb | CSF | Skull | Head |
+
+Compared with v0.3: amygdala and hippocampus are part of GM, the basal
+ganglia (pallidum, putamen, caudate, accumbens) are one deep_nuclei class,
+the cerebellum class holds the whole cerebellum, and dura and vessels go to
+CSF / Head. (The finer regions are separate v0.4 region models, not ported.)
+
+```bash
+siamize -i T1w.nii.gz -o labels.nii.gz --siam 0.4             # cascade, fold 0
+siamize -i T1w.nii.gz -o labels.nii.gz --siam 0.4 -M 0,1,2,3,4 # 5-fold ensemble
+siamize -i T1w.nii.gz -o labels.nii.gz --siam 0.4 --lowres    # 1 mm stage only
+siamize -i T1w.nii.gz -o tpm.nii.gz --siam 0.4 --tpm 1        # 9-channel TPM
+siamize -i T1w.nii.gz -o spm.nii.gz --siam 0.4 -C spm         # SPM 6 tissues
+```
+
+MATLAB / Octave: `siamize(img, 0, struct('siam', 0.4))` (`'lowres', 1` for the
+first stage only).
+
+The weight files are `v04_lowres_fold_<N>_fp16.{mnn,onnx}` and
+`v04_cascade_fold_<N>_fp16.{mnn,onnx}`, downloaded from `db=siam_v04` on
+NeuroJSON (docs `mnn_f16` / `dynshape`, as v0.3's) into the usual cache;
+`tools/onnx_export/export_v04.py` exports them from the Hugging Face
+`.safetensors` checkpoints. The `.mnn` files need NeuroJSON/MNN with the
+native InstanceNorm (`MNN_INSTANCENORM_NATIVE=1` at conversion; see
+`tools/mnn_probe/patches/README.md`).
+
+**Accuracy** (kwong scan, against nnU-Net 2.8.1's own predictor on the same
+weights, `tools/onnx_export/ref_v04.py`): fold 0, 99.69 % of voxels agree
+(Dice GM 0.994, WM 0.996, Thal 0.997, deep_nuclei 0.992, Cereb 0.993, CSF
+0.987, Skull 0.989, Head 0.993); 5 folds, 99.76 %. MNN OpenCL on four GPUs,
+the MNN CPU backend and ONNX Runtime CUDA agree with each other to within
+~0.01 % of voxels. As for v0.3, the remaining gap is mostly the cubic
+resampling of the input (the 1 mm stage alone: 99.75 %). Smaller patches
+cost more accuracy than with v0.3 (160x160x128: 98.9 %), so siamize keeps
+the plans' patches on any GPU with >= 7 GB.
+
+**Speed** (kwong, 256x256x128 at 1x1x1.33 mm, end to end, warm runs; MNN
+OpenCL with fp16 weights unless noted; TITAN V = bixi's second card, on a
+PCIe x1 link):
+
+| GPU | v0.3 fold 0 | v0.4 `--lowres` fold 0 | v0.4 cascade fold 0 | v0.4 cascade 5 folds |
+|---|---|---|---|---|
+| RTX 5090 | 3.2 s | 2.1 s | 6.3 s | 37.4 s |
+| RTX 4090 | 4.6 s | 2.6 s | 8.8 s | 51.3 s |
+| TITAN V | 7.7 s | 3.2 s | 19.7 s | 140.2 s |
+| RTX 2080 SUPER (8 GB) | 8.1 s | 7.3 s | 33.2 s | 158.0 s |
+| ONNX Runtime CUDA, RTX 5090 | 6.1 s | 2.9 s | 11.7 s | |
+| ONNX Runtime CUDA, RTX 4090 | 5.6 s | 2.4 s | 13.8 s | |
+| nnU-Net 2.8.1 (PyTorch), RTX 5090 | | 12.8 s | 96.5 s | 106.7 s |
+
+(nnU-Net: prediction time only, after a few seconds of model loading.)
+ONNX Runtime on an 8 GB GPU needs `--lowmem` or `-P 160x160x128` for v0.4.
+Most of the cascade's time is its 0.5 mm stage (36 tiles of 192^3 on this
+head); `--lowres` is the 1 mm tissue segmentation alone.
 
 ### 4. Regression test (optional)
 

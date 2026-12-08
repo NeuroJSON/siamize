@@ -596,7 +596,16 @@ long available_vram_mb(int gpuid = 0) {
     \param  tok  one model spec token
     \return      expanded filename if \a tok was a digit, else \a tok verbatim
 */
-std::string expand_fold_shortcut(const std::string& tok) {
+std::string expand_fold_shortcut(const std::string& tok, const std::string& stage = "") {
+    if (tok.size() == 1 && tok[0] >= '0' && tok[0] <= '9' && !stage.empty()) {
+        // SIAM v0.4: one file per stage and fold, v04_<lowres|cascade>_fold_<N>
+#ifdef SIAMIZE_HAS_MNN
+        return stage + "_fold_" + tok + "_fp16.mnn";
+#else
+        return stage + "_fold_" + tok + "_fp16.onnx";
+#endif
+    }
+
     if (tok.size() == 1 && tok[0] >= '0' && tok[0] <= '9') {
 #ifdef SIAMIZE_HAS_MNN
         // MNN backend: native-Conv3D .mnn binaries with fp16-stored
@@ -624,7 +633,7 @@ std::string expand_fold_shortcut(const std::string& tok) {
 */
 void usage(const char* exe) {
     std::fprintf(stderr,
-                 "[siamize]  v0.2.0 (Agate)  Native C++ port of SIAM v0.3 full-head segmentation\n"
+                 "[siamize]  v0.2.0 (Agate)  Native C++ port of SIAM v0.3 / v0.4 full-head segmentation\n"
                  "           URL: https://github.com/NeuroJSON/siamize, Author: Qianqian Fang\n"
                  "\n"
                  "Usage: %s -i input.nii(.gz) -o output.nii.gz [-M 0,1,2,3,4] [-c auto] [-G 0] [-t N] [-v]\n"
@@ -825,8 +834,21 @@ void usage(const char* exe) {
                  "      --step r        sliding-window stride as a fraction of the patch, in\n"
                  "                      (0,1], default 0.5 (nnU-Net). 0.75 or 1 cuts the tiles\n"
                  "                      (faster) with slightly more seam error.\n"
-                 "  -u, --spacing v     target isotropic spacing in mm, default 0.75 (SIAM v0.3 training).\n"
-                 "  -C, --classes N|spm number of output classes (default 18 = SIAM v0.3).\n"
+                 "      --siam V        SIAM model generation: 0.3 (default) or 0.4. SIAM v0.4\n"
+                 "                      segments 9 tissue classes (background, GM, Thal,\n"
+                 "                      deep_nuclei, WM, Cereb, CSF, Skull, Head) with a 1 mm\n"
+                 "                      first stage (patch 224x192x160) and a 0.5 mm cascade\n"
+                 "                      stage (patch 192x192x192) that also reads the first\n"
+                 "                      stage's labels, as nnU-Net's 3d_lowres + 3d_cascade_fullres.\n"
+                 "                      -M 0..4 expands to v04_cascade_fold_<N> (+ the matching\n"
+                 "                      v04_lowres_fold_<N>); -P sets the final stage's patch.\n"
+                 "      --lowres        with --siam 0.4: the 1 mm first stage only (-u 1.0;\n"
+                 "                      ~5x faster, tissue labels at 1 mm)\n"
+                 "      --models-lowres L  with --siam 0.4: the first-stage models (default: one\n"
+                 "                      per -M entry, v04_cascade -> v04_lowres in the name)\n"
+                 "  -u, --spacing v     target isotropic spacing in mm, default 0.75 (SIAM v0.3\n"
+                 "                      training; v0.4: 0.5, or 1.0 with --lowres).\n"
+                 "  -C, --classes N|spm number of output classes (default 18 = SIAM v0.3, 9 = v0.4).\n"
                  "                      Pass an integer to drive a non-SIAM model with N\n"
                  "                      output channels. Pass 'spm' to remap SIAM v0.3's\n"
                  "                      18 classes into SPM12's 6 TPM channels (GM, WM,\n"
@@ -1048,6 +1070,12 @@ int main(int argc, char** argv) {
     int64_t num_classes_out = 18;   // saved output channels (may differ for --classes spm)
     ClassSet class_set = ClassSet::CUSTOM_N;
     siam::EngineTuning engine_tuning;
+    int siam_version   = 3;        // --siam: model generation, 3 = SIAM v0.3, 4 = v0.4
+    bool lowres_only   = false;    // --lowres: v0.4's first (1 mm) stage only
+    bool spacing_set   = false;
+    bool classes_set   = false;
+    std::string models_lowres_csv; // --models-lowres: v0.4 first-stage models
+    std::array<int64_t, 3> patch1 = {224, 192, 160};   // v0.4 first stage (plans 3d_lowres)
 
     // Per-flag "user explicitly set this" trackers. Used by the post-
     // parse auto-safe block to avoid stomping on flags the user passed
@@ -1144,8 +1172,10 @@ int main(int argc, char** argv) {
             threads_set = true;
         } else if (a == "-u" || a == "--spacing") {
             target_spacing = std::stof(need());
+            spacing_set = true;
         } else if (a == "-C" || a == "--classes") {
             std::string s = need();
+            classes_set = true;
 
             if (s == "spm" || s == "SPM") {
                 class_set       = ClassSet::SPM;
@@ -1236,6 +1266,21 @@ int main(int argc, char** argv) {
                              "shuffle, min, align (got '%s')\n", s.c_str());
                 return 2;
             }
+        } else if (a == "--siam") {
+            const std::string v = need();
+
+            if (v == "3" || v == "0.3" || v == "v0.3" || v == "v03") {
+                siam_version = 3;
+            } else if (v == "4" || v == "0.4" || v == "v0.4" || v == "v04") {
+                siam_version = 4;
+            } else {
+                std::fprintf(stderr, "--siam must be 0.3 or 0.4 (got '%s')\n", v.c_str());
+                return 2;
+            }
+        } else if (a == "--lowres") {
+            lowres_only = true;
+        } else if (a == "--models-lowres") {
+            models_lowres_csv = need();
         } else if (a == "--upsample") {
             upsample_mode = true;
         } else if (a == "--lowmem") {
@@ -1536,6 +1581,41 @@ int main(int argc, char** argv) {
         }
     }
 
+    // SIAM v0.4 (--siam 0.4): 9 tissue classes; a 1 mm first stage
+    // (patch 224x192x160) and a 0.5 mm cascade stage (192x192x192) that also
+    // takes the first stage's labels; --lowres keeps the first stage only.
+    if (siam_version == 4) {
+        if (!classes_set || class_set == ClassSet::SPM) {
+            num_classes = 9;
+        }
+
+        if (!classes_set) {
+            num_classes_out = 9;
+        }
+
+        if (!patch_set) {
+            patch = lowres_only ? patch1 : std::array<int64_t, 3> {192, 192, 192};
+        }
+
+        if (lowres_only && patch_set) {
+            patch1 = patch;
+        }
+
+        if (!spacing_set) {
+            target_spacing = lowres_only ? 1.0f : 0.5f;
+        }
+    } else if (lowres_only || !models_lowres_csv.empty()) {
+        std::fprintf(stderr, "--lowres / --models-lowres are for --siam 0.4\n");
+        return 2;
+    }
+
+    const int8_t* spm_map = siam::spm6_map(num_classes);
+
+    if (class_set == ClassSet::SPM && !spm_map) {
+        std::fprintf(stderr, "--classes spm needs the 18 SIAM v0.3 or 9 v0.4 classes\n");
+        return 2;
+    }
+
     if (input_path.empty() || output_path.empty()) {
         usage(argv[0]);
         return 2;
@@ -1679,7 +1759,23 @@ int main(int argc, char** argv) {
                                      && avail_vram_mb > 0
                                      && avail_vram_mb < 6 * 1024;
 
-        if (patch_shrink_allowed && !patch_set && (ram_tight || vram_tight)) {
+        if (siam_version == 4) {
+            // v0.4's patches (224x192x160, 192^3) run on an 8 GB GPU (RTX 2080
+            // SUPER: 7.6 GB peak), and a smaller patch costs accuracy (kwong,
+            // 160x160x128: 98.9 % voxel agreement with nnU-Net vs 99.7 % at the
+            // plans' patches). The GPU path keeps < 2 GB on the host, so only a
+            // small GPU, or a CPU run on a RAM-tight host, shrinks the patch.
+            const bool gpu_small = gpu_active && avail_vram_mb > 0 && avail_vram_mb < 7 * 1024;
+            const bool gpu_tiny  = gpu_active && avail_vram_mb > 0 && avail_vram_mb < 5 * 1024;
+
+            if (patch_shrink_allowed && !patch_set && (gpu_tiny || (!gpu_active && lowmem_mode))) {
+                patch = patch1 = {128, 128, 96};
+                auto_applied.push_back("-P 128x128x96");
+            } else if (patch_shrink_allowed && !patch_set && (gpu_small || (!gpu_active && ram_tight))) {
+                patch = patch1 = {160, 160, 128};
+                auto_applied.push_back("-P 160x160x128");
+            }
+        } else if (patch_shrink_allowed && !patch_set && (ram_tight || vram_tight)) {
             if (vram_very_tight) {
                 patch = {128, 128, 96};
                 auto_applied.push_back("-P 128x128x96");
@@ -1821,6 +1917,19 @@ int main(int argc, char** argv) {
         }
     }
 
+    const std::string stage_final = siam_version == 4 ? (lowres_only ? "v04_lowres" : "v04_cascade") : "";
+
+    if (models_csv.empty() && siam_version == 4) {
+        models_csv = "0";
+        siam::log_tag("models", "-M/--models not given; defaulting to SIAM v0.4 fold 0 (%s_fold_0%s)",
+                      lowres_only ? "v04_lowres" : "v04_lowres + v04_cascade",
+#ifdef SIAMIZE_HAS_MNN
+                      "_fp16.mnn");
+#else
+                      "_fp16.onnx");
+#endif
+    }
+
     if (models_csv.empty()) {
 #ifdef SIAMIZE_HAS_MNN
         models_csv = "fold_0_fp16.mnn";
@@ -1837,8 +1946,35 @@ int main(int argc, char** argv) {
 
     auto model_paths = split_csv(models_csv);
 
+    // v0.4 cascade: the first-stage models, from --models-lowres, or one per
+    // -M entry (a fold digit, or a v04_cascade name with v04_lowres in it)
+    std::vector<std::string> model_paths_lowres;
+
+    if (siam_version == 4 && !lowres_only) {
+        if (!models_lowres_csv.empty()) {
+            model_paths_lowres = split_csv(models_lowres_csv);
+
+            for (auto& m : model_paths_lowres) {
+                m = expand_fold_shortcut(m, "v04_lowres");
+            }
+        } else {
+            for (const auto& m : model_paths) {
+                const std::string e = expand_fold_shortcut(m, "v04_cascade");
+                const size_t at = e.rfind("v04_cascade");
+
+                if (at == std::string::npos) {
+                    std::fprintf(stderr, "siamize: no first-stage model for '%s': pass --models-lowres\n",
+                                 m.c_str());
+                    return 2;
+                }
+
+                model_paths_lowres.push_back(e.substr(0, at) + "v04_lowres" + e.substr(at + 11));
+            }
+        }
+    }
+
     for (auto& m : model_paths) {
-        m = expand_fold_shortcut(m);
+        m = expand_fold_shortcut(m, stage_final);
     }
 
     auto t_start = std::chrono::steady_clock::now();
@@ -1851,10 +1987,62 @@ int main(int argc, char** argv) {
     {
         const std::string cached = model_paths.empty()
                                    ? std::string()
+                                   : siam::cached_model_path(model_paths_lowres.empty() ? model_paths[0]
+                                           : model_paths_lowres[0], siam::WeightVariant::MNN);
+
+        const std::string second = model_paths_lowres.empty() ? std::string()
                                    : siam::cached_model_path(model_paths[0], siam::WeightVariant::MNN);
 
-        if (!cached.empty()) {
-            siam::prefetch_model(cached);
+        // Whole engines (model + session + kernels), built in the background on
+        // one device: the first while the input loads, a cascade's second while
+        // the first stage runs (both sessions then share the GPU: only with
+        // >= 20 GB free). SIAMIZE_ENGINE_PREFETCH=0 keeps the model-parse
+        // prefetch only.
+        const char* ep = std::getenv("SIAMIZE_ENGINE_PREFETCH");
+        const bool engine_prefetch = !(ep && ep[0] == '0') && device_tunings.size() <= 1 && !cached.empty();
+
+        if (engine_prefetch) {
+            // every fold's engine in the order the stages use them, one ahead
+            // of the running one (two sessions on the GPU: >= 20 GB), or just
+            // the first
+            std::vector<std::pair<std::string, std::array<int64_t, 3>>> items;
+            const bool ahead = avail_vram_mb >= 20 * 1024;
+
+            for (const auto& m : model_paths_lowres) {
+                const std::string c = siam::cached_model_path(m, siam::WeightVariant::MNN);
+
+                if (c.empty() || (!items.empty() && !ahead)) {
+                    break;
+                }
+
+                items.emplace_back(c, patch1);
+            }
+
+            for (const auto& m : model_paths) {
+                const std::string c = siam::cached_model_path(m, siam::WeightVariant::MNN);
+
+                if (c.empty() || (!items.empty() && !ahead)) {
+                    break;
+                }
+
+                items.emplace_back(c, patch);
+            }
+
+            if (!second.empty() && !ahead) {
+                siam::prefetch_model(second);
+            }
+
+            siam::EngineTuning t = device_tunings.empty() ? engine_tuning : device_tunings[0];
+            siam::prefetch_engines(items, threads, device, t, verbose);
+        } else {
+            if (!cached.empty()) {
+                siam::prefetch_model(cached);
+            }
+
+            // a cascade's second-stage model too: parsed while the first stage runs
+            if (!second.empty()) {
+                siam::prefetch_model(second);
+            }
         }
     }
 #endif
@@ -1914,7 +2102,11 @@ int main(int argc, char** argv) {
     // Forward path: cubic Catmull-Rom (matches scipy order=3 to within ~0.1% Dice).
     Volume resampled = siam::resample_cubic(crop.cropped, new_shape[0], new_shape[1], new_shape[2]);
     siam::phase_mark("resample (cubic)");
-    crop.cropped = Volume{};  // free
+    const bool cascade = siam_version == 4 && !lowres_only;
+
+    if (!cascade) {
+        crop.cropped = Volume{};  // free (a cascade resamples it again for its first stage)
+    }
 
     // Resolve every model spec: existing path, cache lookup, or auto-fetch.
     // Done here (after preprocessing) so [weights] lines land between
@@ -1950,6 +2142,15 @@ int main(int argc, char** argv) {
 
 #endif
 
+    for (auto& m : model_paths_lowres) {
+        try {
+            m = siam::resolve_model_path(m, verbose, weight_variant);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "siamize: %s\n", e.what());
+            return 3;
+        }
+    }
+
     for (auto& m : model_paths) {
         try {
             m = siam::resolve_model_path(m, verbose, weight_variant);
@@ -1974,13 +2175,33 @@ int main(int argc, char** argv) {
     siam::GpuPostLabels gpu_post;
 
     if (!tpm_mode && !upsample_mode && num_classes <= 32 &&
-            (class_set == ClassSet::CUSTOM_N || (class_set == ClassSet::SPM && num_classes == 18))) {
+            (class_set == ClassSet::CUSTOM_N || (class_set == ClassSet::SPM && spm_map))) {
         gpu_post.dst = {crop.bbox[0][1] - crop.bbox[0][0],
                         crop.bbox[1][1] - crop.bbox[1][0],
                         crop.bbox[2][1] - crop.bbox[2][0]};
-        gpu_post.spm_map = (class_set == ClassSet::SPM) ? SIAM18_TO_SPM6 : nullptr;
+        gpu_post.spm_map = (class_set == ClassSet::SPM) ? spm_map : nullptr;
         post_codes.resize(static_cast<size_t>(gpu_post.dst[0] * gpu_post.dst[1] * gpu_post.dst[2]));
         gpu_post.codes = post_codes.data();
+    }
+
+    // v0.4 cascade: first stage, then its labels on the final grid as the
+    // second stage's extra input channels
+    std::vector<uint8_t> prev_labels;
+    const std::vector<uint8_t>* prev_ptr = nullptr;
+    int prev_n = 0;
+
+    if (cascade) {
+        const std::array<int64_t, 3> cdim = {crop.cropped.shape[0], crop.cropped.shape[1], crop.cropped.shape[2]};
+        std::vector<uint8_t> lab1 = siam::cascade_first_stage(crop.cropped, spacing_zyx, 1.0f, model_paths_lowres, patch1,
+                                    num_classes, threads, step_ratio, verbose, device, trt_cache_dir,
+                                    engine_tuning, device_tunings, workload);
+        crop.cropped = Volume{};
+        prev_labels = siam::resize_labels(lab1, cdim, new_shape);
+        prev_ptr = &prev_labels;
+        prev_n = static_cast<int>(num_classes - 1);
+        siam::phase_mark("v0.4 first stage + labels to the final grid");
+        siam::log_tag("stage2", "v0.4 cascade stage (Z,Y,X) (%" PRId64 ",%" PRId64 ",%" PRId64 ") @ %.3f mm",
+                      new_shape[0], new_shape[1], new_shape[2], target_spacing);
     }
 
 #ifdef SIAMIZE_HAS_ORT
@@ -1989,7 +2210,7 @@ int main(int argc, char** argv) {
         logits = siam::sliding_window(
                      resampled, model_paths, patch, num_classes,
                      threads, step_ratio, verbose, device, trt_cache_dir, engine_tuning,
-                     device_tunings, workload);
+                     device_tunings, workload, nullptr, prev_ptr, prev_n);
     } catch (const Ort::Exception& e) {
         std::string msg = e.what();
         const bool oom = msg.find("allocate") != std::string::npos
@@ -2032,7 +2253,8 @@ int main(int argc, char** argv) {
             siam::log_cont("giving up on GPU.");
             logits = siam::sliding_window(
                          resampled, model_paths, patch, num_classes,
-                         threads, step_ratio, verbose, std::string("cpu"), trt_cache_dir, engine_tuning);
+                         threads, step_ratio, verbose, std::string("cpu"), trt_cache_dir, engine_tuning,
+                         {}, {}, nullptr, prev_ptr, prev_n);
         } else if (device == "auto" && cuda_init) {
             siam::log_warn("CUDA/cuDNN session init failed: %s", e.what());
             siam::log_hint("-c auto falling back to CPU. Common root causes:");
@@ -2043,7 +2265,8 @@ int main(int argc, char** argv) {
             siam::log_cont("  - pass `-c cpu` to skip GPU entirely");
             logits = siam::sliding_window(
                          resampled, model_paths, patch, num_classes,
-                         threads, step_ratio, verbose, std::string("cpu"), trt_cache_dir, engine_tuning);
+                         threads, step_ratio, verbose, std::string("cpu"), trt_cache_dir, engine_tuning,
+                         {}, {}, nullptr, prev_ptr, prev_n);
         } else if (cuda_init) {
             // User explicitly asked for cuda / tensorrt and the
             // session init failed. Print a useful diagnostic and exit
@@ -2067,7 +2290,8 @@ int main(int argc, char** argv) {
             siam::log_cont("as Reshape -> InstanceNorm2D -> Reshape (see tools/onnx_export/)");
             logits = siam::sliding_window(
                          resampled, model_paths, patch, num_classes,
-                         threads, step_ratio, verbose, std::string("cpu"), trt_cache_dir, engine_tuning);
+                         threads, step_ratio, verbose, std::string("cpu"), trt_cache_dir, engine_tuning,
+                         {}, {}, nullptr, prev_ptr, prev_n);
         } else if (coreml_compile) {
             siam::log_warn("CoreML model compile failed: %s", e.what());
             siam::log_hint("you passed `-c %s`. The SIAM v0.3 ONNX has ops Core ML's", device.c_str());
@@ -2090,7 +2314,7 @@ int main(int argc, char** argv) {
     logits = siam::sliding_window(
                  resampled, model_paths, patch, num_classes,
                  threads, step_ratio, verbose, device, trt_cache_dir, engine_tuning,
-                 device_tunings, workload, gpu_post.codes ? &gpu_post : nullptr);
+                 device_tunings, workload, gpu_post.codes ? &gpu_post : nullptr, prev_ptr, prev_n);
 #endif
 
     resampled = Volume{};  // free
@@ -2246,7 +2470,7 @@ int main(int argc, char** argv) {
                     float spm_bin[SPM6_NUM_CLASSES] = {0, 0, 0, 0, 0, 0};
 
                     for (int64_t c = 0; c < num_classes; ++c) {
-                        spm_bin[SIAM18_TO_SPM6[c]] += logits.channel_ptr(c)[i];
+                        spm_bin[spm_map[c]] += logits.channel_ptr(c)[i];
                     }
 
                     for (int64_t b = 0; b < SPM6_NUM_CLASSES; ++b) {
@@ -2349,7 +2573,7 @@ int main(int argc, char** argv) {
                             float bin[SPM6_NUM_CLASSES] = {0, 0, 0, 0, 0, 0};
 
                             for (int64_t c = 0; c < num_classes; ++c) {
-                                bin[SIAM18_TO_SPM6[c]] +=
+                                bin[spm_map[c]] +=
                                     std::exp(logits.channel_ptr(c)[i_net] - M);
                             }
 
@@ -2491,7 +2715,7 @@ int main(int argc, char** argv) {
                 float spm_bin[SPM6_NUM_CLASSES] = {0, 0, 0, 0, 0, 0};
 
                 for (int64_t c = 0; c < num_classes; ++c) {
-                    spm_bin[SIAM18_TO_SPM6[c]] += logits_back.channel_ptr(c)[i];
+                    spm_bin[spm_map[c]] += logits_back.channel_ptr(c)[i];
                 }
 
                 for (int64_t b = 0; b < SPM6_NUM_CLASSES; ++b) {
@@ -2599,7 +2823,7 @@ int main(int argc, char** argv) {
                         float bin[SPM6_NUM_CLASSES] = {0, 0, 0, 0, 0, 0};
 
                         for (int64_t c = 0; c < num_classes; ++c) {
-                            bin[SIAM18_TO_SPM6[c]] +=
+                            bin[spm_map[c]] +=
                                 std::exp(logits_back.channel_ptr(c)[i] - M);
                         }
 

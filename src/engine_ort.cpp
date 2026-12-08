@@ -169,6 +169,9 @@ class OrtEngine final : public Engine {
     int64_t num_classes() const override {
         return mNumClasses;
     }
+    int64_t in_channels() const override {
+        return mInChannels;
+    }
 
   private:
     std::unique_ptr<Ort::Session> mSession;
@@ -187,6 +190,7 @@ class OrtEngine final : public Engine {
 
     std::array<int64_t, 5> mInputShape{};
     int64_t mPatchVoxels = 0;
+    int64_t mInChannels = 1;
     int64_t mNumClasses = 0;
 };
 
@@ -518,7 +522,16 @@ OrtEngine::OrtEngine(const std::string& model_path,
     mInNames[0]  = mInName.c_str();
     mOutNames[0] = mOutName.c_str();
 
-    mInputShape = {1, 1, patch_size[0], patch_size[1], patch_size[2]};
+    // Input channels as the model declares them (static dim 1; 1 for SIAM
+    // v0.3, 9 for the v0.4 cascade stage: image + one-hot previous labels).
+    {
+        Ort::TypeInfo in_type_info = mSession->GetInputTypeInfo(0);
+        auto in_tensor_info = in_type_info.GetTensorTypeAndShapeInfo();
+        auto in_shape = in_tensor_info.GetShape();
+        mInChannels = (in_shape.size() == 5 && in_shape[1] > 0) ? in_shape[1] : 1;
+    }
+
+    mInputShape = {1, mInChannels, patch_size[0], patch_size[1], patch_size[2]};
     mPatchVoxels = patch_size[0] * patch_size[1] * patch_size[2];
 
     // Read the model's declared output shape for num_classes. The
@@ -550,7 +563,7 @@ void OrtEngine::run_tile(const float* tile, float* logits) {
     // used for in-place writes. We don't write to it here; the const
     // cast is safe.
     Ort::Value in_tensor = Ort::Value::CreateTensor<float>(
-                               mMemInfo, const_cast<float*>(tile), static_cast<size_t>(mPatchVoxels),
+                               mMemInfo, const_cast<float*>(tile), static_cast<size_t>(mInChannels * mPatchVoxels),
                                mInputShape.data(), mInputShape.size());
 
     auto outputs = mSession->Run(Ort::RunOptions{nullptr},

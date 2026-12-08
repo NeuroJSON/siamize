@@ -348,6 +348,17 @@ std::string resolve_model_path(const std::string& spec, bool verbose,
     //    Fall back to the raw uncompressed URL if the .gz form 404s.
     fs::create_directories(cache, ec);
     std::string url_base = default_weights_url(variant);
+
+    // SIAM v0.4's files (v04_<lowres|cascade>_fold_<N>_*) are served from
+    // their own database, db=siam_v04, with the same doc names as v0.3's
+    // (mnn_f16 / mnn_n3d / dynshape)
+    if (base.string().rfind("v04_", 0) == 0) {
+        const size_t at = url_base.find("db=siam_v03");
+
+        if (at != std::string::npos) {
+            url_base.replace(at, 11, "db=siam_v04");
+        }
+    }
     std::string verbose_curl = verbose ? "-#" : "-s";
 
     // url_base is expected to end with the parameter that takes the

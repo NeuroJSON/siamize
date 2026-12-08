@@ -45,6 +45,7 @@ at any moment so peak working-set stays bounded.
 #include "engine.h"
 #include "siam.h"
 #include "siam_log.h"
+#include "preprocess.h"
 
 #include <algorithm>
 #include <array>
@@ -54,8 +55,11 @@ at any moment so peak working-set stays bounded.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <condition_variable>
 #include <exception>
+#include <future>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -64,6 +68,70 @@ at any moment so peak working-set stays bounded.
 #include <vector>
 
 namespace siam {
+
+// ---- engine prefetch -------------------------------------------------------
+// Engines built ahead of time (prefetch_engines), taken by the sliding window
+// that would otherwise build them: keyed by model path and patch.
+namespace {
+std::mutex g_engine_mtx;
+std::map<std::string, std::future<std::unique_ptr<Engine>>> g_engine_futures;
+std::condition_variable g_engine_cv;
+size_t g_engines_taken = 0;     // prefetched engines handed out so far
+
+std::string engine_key(const std::string& path, std::array<int64_t, 3> patch) {
+    return path + "|" + std::to_string(patch[0]) + "x" + std::to_string(patch[1]) + "x" + std::to_string(patch[2]);
+}
+
+std::unique_ptr<Engine> take_prefetched_engine(const std::string& path, std::array<int64_t, 3> patch) {
+    std::future<std::unique_ptr<Engine>> f;
+    {
+        std::lock_guard<std::mutex> lk(g_engine_mtx);
+        auto it = g_engine_futures.find(engine_key(path, patch));
+
+        if (it == g_engine_futures.end()) {
+            return nullptr;
+        }
+
+        f = std::move(it->second);
+        g_engine_futures.erase(it);
+        ++g_engines_taken;
+    }
+    g_engine_cv.notify_all();
+    return f.get();   // rethrows a failed background build
+}
+}  // namespace
+
+void prefetch_engines(const std::vector<std::pair<std::string, std::array<int64_t, 3>>>& items,
+                      int intra_threads, const std::string& device, const EngineTuning& tuning,
+                      bool verbose) {
+    // one background thread, building the engines in order: the first is
+    // ready soonest, each later one is built once the one before it was taken
+    // (so at most the running engine and the next one exist on the device)
+    auto promises = std::make_shared<std::vector<std::promise<std::unique_ptr<Engine>>>>(items.size());
+    size_t base = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_engine_mtx);
+        base = g_engines_taken;
+
+        for (size_t i = 0; i < items.size(); ++i) {
+            g_engine_futures[engine_key(items[i].first, items[i].second)] = (*promises)[i].get_future();
+        }
+    }
+    std::thread([items, promises, intra_threads, device, tuning, verbose, base]() {
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (i > 0) {
+                std::unique_lock<std::mutex> lk(g_engine_mtx);
+                g_engine_cv.wait(lk, [&] { return g_engines_taken >= base + i; });
+            }
+            try {
+                (*promises)[i].set_value(make_engine(items[i].first, items[i].second, intra_threads,
+                                                     device, tuning, verbose));
+            } catch (...) {
+                (*promises)[i].set_exception(std::current_exception());
+            }
+        }
+    }).detach();
+}
 
 namespace {
 
@@ -217,7 +285,9 @@ LogitsVolume sliding_window(const Volume& data,
                             const EngineTuning& engine_tuning,
                             const std::vector<EngineTuning>& device_tunings,
                             const std::vector<float>& workload,
-                            GpuPostLabels* gpu_post) {
+                            GpuPostLabels* gpu_post,
+                            const std::vector<uint8_t>* prev_labels,
+                            int prev_nlabels) {
     if (model_paths.empty()) {
         throw std::runtime_error("no model paths provided");
     }
@@ -236,11 +306,13 @@ LogitsVolume sliding_window(const Volume& data,
     int64_t padZ = std::max<int64_t>(patch_size[0], Z);
     int64_t padY = std::max<int64_t>(patch_size[1], Y);
     int64_t padX = std::max<int64_t>(patch_size[2], X);
-    Volume padded;
+    // the padded volume: \a data itself unless it is smaller than the patch
+    Volume padded_store;
+    const Volume* padded_ptr = &data;
 
-    if (padZ == Z && padY == Y && padX == X) {
-        padded = data;
-    } else {
+    if (!(padZ == Z && padY == Y && padX == X)) {
+        Volume& padded = padded_store;
+        padded_ptr = &padded_store;
         padded.resize(padZ, padY, padX);
         int64_t lz = (padZ - Z) / 2, ly = (padY - Y) / 2, lx = (padX - X) / 2;
 
@@ -253,7 +325,35 @@ LogitsVolume sliding_window(const Volume& data,
         }
     }
 
+    const Volume& padded = *padded_ptr;
     int64_t spatZ = padded.shape[0], spatY = padded.shape[1], spatX = padded.shape[2];
+
+    // Cascade input: the previous stage's labels, padded like the image
+    // (label 0 in the pad). Gathered per tile as one-hot channels.
+    const int64_t in_ch = 1 + ((prev_labels && prev_nlabels > 0) ? prev_nlabels : 0);
+    std::vector<uint8_t> prev_store;
+    const uint8_t* prev_padded = nullptr;
+
+    if (in_ch > 1) {
+        if (prev_labels->size() != static_cast<size_t>(Z * Y * X)) {
+            throw std::runtime_error("cascade labels do not match the image grid");
+        }
+
+        if (spatZ == Z && spatY == Y && spatX == X) {
+            prev_padded = prev_labels->data();
+        } else {
+            prev_store.assign(static_cast<size_t>(spatZ * spatY * spatX), 0);
+            prev_padded = prev_store.data();
+            const int64_t lz = (spatZ - Z) / 2, ly = (spatY - Y) / 2, lx = (spatX - X) / 2;
+
+            for (int64_t z = 0; z < Z; ++z) {
+                for (int64_t y = 0; y < Y; ++y) {
+                    std::copy_n(&(*prev_labels)[(z * Y + y) * X], X,
+                                &prev_store[((z + lz) * spatY + y + ly) * spatX + lx]);
+                }
+            }
+        }
+    }
 
     auto stepsZ = compute_steps(spatZ, patch_size[0], step_ratio);
     auto stepsY = compute_steps(spatY, patch_size[1], step_ratio);
@@ -298,6 +398,11 @@ LogitsVolume sliding_window(const Volume& data,
         for (int64_t sy : stepsY) {
             for (int64_t sx : stepsX) {
                 tiles.push_back({sz, sy, sx});
+
+                // rows of one tile are disjoint: in parallel, the per-voxel
+                // sum keeps its tile order (few threads: ~28 MB per tile, and
+                // a 128-thread pool per tile costs more than it saves)
+                #pragma omp parallel for schedule(static) num_threads(8)
 
                 for (int64_t z = 0; z < patch_size[0]; ++z) {
                     for (int64_t y = 0; y < patch_size[1]; ++y) {
@@ -380,7 +485,8 @@ LogitsVolume sliding_window(const Volume& data,
 
     siam::phase_mark("tile list + gaussian coverage");
     const auto worker = [&](int dev) {
-        std::vector<float> input_buf(patchN);
+        std::vector<float> input_buf(patchN);  // channel 0; grown for the host one-hot path
+        std::vector<uint8_t> lab_buf;         // cascade tile labels (device one-hot path)
         std::vector<float> pred_buf;          // host path only (allocated on first use)
         siam::phase_mark("worker: input/pred buffers");
         std::unique_ptr<Engine> engine;
@@ -435,8 +541,12 @@ LogitsVolume sliding_window(const Volume& data,
             // Ort::Session / MNN MNN::Session) for this fold's weights.
             // Released at the fold's end before the next fold loads.
             auto _me0 = sclk::now();
-            engine = siam::make_engine(model_paths[fi], patch_size, intra_threads,
-                                       device, devs[dev], verbose);
+            engine = (ndev == 1) ? take_prefetched_engine(model_paths[fi], patch_size) : nullptr;
+
+            if (!engine) {
+                engine = siam::make_engine(model_paths[fi], patch_size, intra_threads,
+                                           device, devs[dev], verbose);
+            }
 
             if (prof) {
                 fprintf(stderr, "[sliding] device %d fold %" PRId64 " make_engine (model load + session + resize): %.1f ms\n",
@@ -446,6 +556,14 @@ LogitsVolume sliding_window(const Volume& data,
             // Defensive: the model's declared num_classes must agree with
             // the caller's. If it doesn't, the accumulator math silently
             // misaligns.
+            if (engine->in_channels() != in_ch) {
+                throw std::runtime_error(
+                    "fold " + std::to_string(fi) + " (" + model_paths[fi] + ") takes " +
+                    std::to_string(engine->in_channels()) + " input channels, the pipeline gives " +
+                    std::to_string(in_ch) + (in_ch > 1 ? " (cascade stage: image + previous labels)" :
+                                             " (is it a cascade-stage model?)"));
+            }
+
             if (engine->num_classes() != num_classes) {
                 throw std::runtime_error(
                     "fold " + std::to_string(fi) + " (" + model_paths[fi] +
@@ -459,8 +577,11 @@ LogitsVolume sliding_window(const Volume& data,
             // the per-tile device->host readback and the host accumulate loop
             // are replaced by one per-fold readback in close_fold(). Falls back
             // to the host path if begin() fails (e.g. device alloc too big).
-            use_gpu_accum = (engine->gpu_accum_supported() ||
-                             (want_post && engine->gpu_post_supported())) &&
+            // Accumulate on the device whenever the engine can (MNN OpenCL,
+            // fp32 BUFFER): one readback per fold (none with GPU post) instead
+            // of every tile's logits. A device accumulator too big for the GPU
+            // fails begin() and keeps the host path.
+            use_gpu_accum = (engine->gpu_accum_supported() || engine->gpu_post_supported()) &&
                             engine->gpu_accum_begin({spatZ, spatY, spatX}, gauss.data());
 
             if (!use_gpu_accum && logits.data.empty()) {
@@ -468,7 +589,7 @@ LogitsVolume sliding_window(const Volume& data,
                 logits.resize(num_classes, spatZ, spatY, spatX);
             }
 
-            if (prof && (engine->gpu_accum_supported() || (want_post && engine->gpu_post_supported()))) {
+            if (prof && (engine->gpu_accum_supported() || engine->gpu_post_supported())) {
                 fprintf(stderr, "[sliding] device %d fold %" PRId64 " GPU accumulation: %s\n",
                         dev + 1, fi, use_gpu_accum ? "ON" : "begin() failed -> host path");
             }
@@ -495,11 +616,51 @@ LogitsVolume sliding_window(const Volume& data,
                 }
             }
 
+            // cascade on the GPU path: the labels go up as uint8, expanded to
+            // the one-hot channels on the device (8x less host->device data)
+            const bool onehot_dev = in_ch > 1 && use_gpu_accum && engine->gpu_onehot_supported();
+
+            if (onehot_dev) {
+                lab_buf.resize(patchN);
+
+                for (int64_t z = 0; z < patch_size[0]; ++z) {
+                    for (int64_t y = 0; y < patch_size[1]; ++y) {
+                        std::copy_n(&prev_padded[((sz + z) * spatY + sy + y) * spatX + sx], patch_size[2],
+                                    &lab_buf[(z * patch_size[1] + y) * patch_size[2]]);
+                    }
+                }
+            }
+
+            // cascade: one-hot channels 1..prev_nlabels of the previous labels
+            // (8 x the patch: ~30 ms per 192^3 tile single-threaded)
+            if (in_ch > 1 && !onehot_dev && input_buf.size() < static_cast<size_t>(in_ch * patchN)) {
+                input_buf.resize(in_ch * patchN);
+            }
+
+            if (in_ch > 1 && !onehot_dev) {
+                #pragma omp parallel for schedule(static)
+
+                for (int64_t z = 0; z < patch_size[0]; ++z) {
+                    for (int64_t y = 0; y < patch_size[1]; ++y) {
+                        const uint8_t* lab = &prev_padded[((sz + z) * spatY + sy + y) * spatX + sx];
+                        const int64_t row = z * patch_size[1] * patch_size[2] + y * patch_size[2];
+
+                        for (int64_t c = 1; c < in_ch; ++c) {
+                            float* dst = &input_buf[c * patchN + row];
+
+                            for (int64_t x = 0; x < patch_size[2]; ++x) {
+                                dst[x] = (lab[x] == c) ? 1.0f : 0.0f;
+                            }
+                        }
+                    }
+                }
+            }
+
             auto _r0 = sclk::now();
 
             if (use_gpu_accum) {
                 // Forward + accumulate on the GPU; no readback here.
-                engine->gpu_accum_tile(input_buf.data(), sz, sy, sx);
+                engine->gpu_accum_tile(input_buf.data(), sz, sy, sx, onehot_dev ? lab_buf.data() : nullptr);
             } else {
                 if (pred_buf.empty()) {
                     pred_buf.resize(num_classes * patchN);
@@ -678,5 +839,140 @@ LogitsVolume sliding_window(const Volume& data,
 
     return logits;
 }
+
+/*******************************************************************************/
+/*! \fn    std::vector<uint8_t> resize_labels(const std::vector<uint8_t>& lab,
+                                          std::array<int64_t, 3> in,
+                                          std::array<int64_t, 3> out)
+    \brief nnU-Net's resize_segmentation (order 1): a label map on another grid
+
+    For each label, its indicator is resampled linearly (half-pixel centers,
+    edge clamped: skimage's resize, as resample_trilinear) and the voxels where
+    it reaches 0.5 take the label, the larger labels last; 0 elsewhere. How
+    nnU-Net brings a cascade's first-stage segmentation to the second stage's
+    grid.
+*/
+std::vector<uint8_t> resize_labels(const std::vector<uint8_t>& lab,
+        std::array<int64_t, 3> in, std::array<int64_t, 3> out) {
+    std::array<std::vector<int64_t>, 3> i0, i1;
+    std::array<std::vector<double>, 3> w;
+
+    for (int a = 0; a < 3; ++a) {
+        const double s = static_cast<double>(in[a]) / out[a];
+        i0[a].resize(out[a]);
+        i1[a].resize(out[a]);
+        w[a].resize(out[a]);
+
+        for (int64_t k = 0; k < out[a]; ++k) {
+            const double t = (k + 0.5) * s - 0.5;
+            const int64_t f = static_cast<int64_t>(std::floor(t));
+            i0[a][k] = std::min<int64_t>(std::max<int64_t>(f, 0), in[a] - 1);
+            i1[a][k] = std::min<int64_t>(std::max<int64_t>(f + 1, 0), in[a] - 1);
+            w[a][k] = t - f;
+        }
+    }
+
+    std::vector<uint8_t> res(static_cast<size_t>(out[0] * out[1] * out[2]), 0);
+
+    #pragma omp parallel for schedule(static)
+
+    for (int64_t z = 0; z < out[0]; ++z) {
+        for (int64_t y = 0; y < out[1]; ++y) {
+            for (int64_t x = 0; x < out[2]; ++x) {
+                double acc[256] = {0};
+                int lmax = 0;
+
+                for (int c = 0; c < 8; ++c) {
+                    const int64_t zz = (c & 4) ? i1[0][z] : i0[0][z];
+                    const int64_t yy = (c & 2) ? i1[1][y] : i0[1][y];
+                    const int64_t xx = (c & 1) ? i1[2][x] : i0[2][x];
+                    const double wt = ((c & 4) ? w[0][z] : 1.0 - w[0][z]) *
+                                      ((c & 2) ? w[1][y] : 1.0 - w[1][y]) *
+                                      ((c & 1) ? w[2][x] : 1.0 - w[2][x]);
+                    const uint8_t l = lab[(zz * in[1] + yy) * in[2] + xx];
+                    acc[l] += wt;
+                    lmax = std::max<int>(lmax, l);
+                }
+
+                uint8_t best = 0;
+
+                for (int l = 1; l <= lmax; ++l) {
+                    if (acc[l] >= 0.5) {
+                        best = static_cast<uint8_t>(l);
+                    }
+                }
+
+                res[(z * out[1] + y) * out[2] + x] = best;
+            }
+        }
+    }
+
+    return res;
+}
+
+/*******************************************************************************/
+/*! \fn    std::vector<uint8_t> cascade_first_stage(...)
+    \brief SIAM v0.4 cascade, first (1 mm) stage: its labels on the cropped grid
+
+    Resamples the cropped, z-scored input to \a spacing, runs the first-stage
+    models and brings the argmax back to the cropped input grid, as nnU-Net
+    exports the first stage before the second reads it: logits resampled
+    linearly to the input grid, then the argmax. On MNN OpenCL with one fold
+    the logits never leave the GPU (GpuPostLabels).
+*/
+std::vector<uint8_t> cascade_first_stage(const Volume& cropped,
+        std::array<float, 3> spacing_zyx, float spacing,
+        const std::vector<std::string>& models, std::array<int64_t, 3> patch,
+        int64_t num_classes, int threads, float step_ratio, bool verbose,
+        const std::string& device, const std::string& trt_cache_dir,
+        const EngineTuning& engine_tuning,
+        const std::vector<EngineTuning>& device_tunings,
+        const std::vector<float>& workload) {
+    const std::array<int64_t, 3> cdim = {cropped.shape[0], cropped.shape[1], cropped.shape[2]};
+    const auto shape1 = compute_new_shape(cdim, spacing_zyx, {spacing, spacing, spacing});
+    log_tag("stage1", "v0.4 first stage (Z,Y,X) (%" PRId64 ",%" PRId64 ",%" PRId64 ") @ %.3f mm",
+                  shape1[0], shape1[1], shape1[2], spacing);
+    Volume r1 = resample_cubic(cropped, shape1[0], shape1[1], shape1[2]);
+
+    std::vector<uint8_t> codes(static_cast<size_t>(cdim[0] * cdim[1] * cdim[2]));
+    GpuPostLabels post;
+    post.dst = cdim;
+    post.codes = codes.data();
+    LogitsVolume lg = sliding_window(r1, models, patch, num_classes, threads, step_ratio, verbose,
+                                           device, trt_cache_dir, engine_tuning, device_tunings, workload, &post);
+    r1 = Volume{};
+
+    if (post.done) {
+        for (auto& c : codes) {
+            c &= 31;
+        }
+
+        return codes;
+    }
+
+    // host path: per-channel trilinear back to the cropped grid, then argmax
+    std::vector<float> best(codes.size(), -std::numeric_limits<float>::infinity());
+    Volume tmp;
+    tmp.shape = {lg.spat[0], lg.spat[1], lg.spat[2]};
+    tmp.data.resize(static_cast<size_t>(lg.cstride()));
+
+    for (int64_t c = 0; c < num_classes; ++c) {
+        std::copy_n(lg.channel_ptr(c), lg.cstride(), tmp.data.data());
+        Volume v = resample_trilinear(tmp, cdim[0], cdim[1], cdim[2]);
+        const int64_t n = static_cast<int64_t>(codes.size());
+
+        #pragma omp parallel for schedule(static)
+
+        for (int64_t i = 0; i < n; ++i) {
+            if (c == 0 || v.data[i] > best[i]) {
+                best[i] = v.data[i];
+                codes[i] = static_cast<uint8_t>(c);
+            }
+        }
+    }
+
+    return codes;
+}
+
 
 }  // namespace siam

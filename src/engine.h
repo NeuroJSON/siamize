@@ -75,6 +75,13 @@ class Engine {
     /// Useful for sanity-checking the caller's `logits` buffer size.
     virtual int64_t num_classes() const = 0;
 
+    /// Input channels the model declares (1 for SIAM v0.3 and the v0.4 first
+    /// stage; a cascade stage also takes the previous stage's one-hot labels).
+    /// run_tile() / gpu_accum_tile() take in_channels() x patch voxels.
+    virtual int64_t in_channels() const {
+        return 1;
+    }
+
     // ---- Optional GPU-side sliding accumulation -------------------------
     //
     // When gpu_accum_supported() is true, the driver uses this trio instead
@@ -104,11 +111,21 @@ class Engine {
     /// Forward one tile and accumulate its Gaussian-weighted logits into the
     /// device accumulator at offset (sz,sy,sx). No host readback.
     virtual void gpu_accum_tile(const float* tile,
-                                int64_t sz, int64_t sy, int64_t sx) {
+                                int64_t sz, int64_t sy, int64_t sx,
+                                const uint8_t* labels = nullptr) {
         (void)tile;
         (void)sz;
         (void)sy;
         (void)sx;
+        (void)labels;
+    }
+
+    /// True if gpu_accum_tile() takes a cascade tile compactly: \a tile the
+    /// image channel only and \a labels the previous stage's labels of the
+    /// patch, expanded to the one-hot input channels on the device (8x less
+    /// host->device traffic than the floats).
+    virtual bool gpu_onehot_supported() const {
+        return false;
     }
 
     /// Add this fold's accumulated weighted logits into the host buffer

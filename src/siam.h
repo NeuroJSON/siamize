@@ -243,7 +243,28 @@ constexpr int8_t SIAM18_TO_SPM6[18] = {
     4,   // 16 Head       -> Soft
     0,   // 17 Anomalies  -> GM
 };
+/**
+ * SIAM v0.4's tissue classes (Dataset782, 9 classes: background, GM, Thal,
+ * deep_nuclei, WM, Cereb, CSF, Skull, Head) to the same SPM 6 bins. The v0.4
+ * cerebellum class holds the whole cerebellum (cortex and white matter); it
+ * goes to GM, the larger part. Amygdala and hippocampus are in v0.4's GM.
+ */
+constexpr int8_t SIAM9_TO_SPM6[9] = {
+    5,   // 0  background  -> Air
+    0,   // 1  GM          -> GM
+    0,   // 2  Thal        -> GM
+    0,   // 3  deep_nuclei -> GM
+    1,   // 4  WM          -> WM
+    0,   // 5  Cereb       -> GM
+    2,   // 6  CSF         -> CSF
+    3,   // 7  Skull       -> Bone
+    4,   // 8  Head        -> Soft
+};
 constexpr int64_t SPM6_NUM_CLASSES = 6;
+/** The SIAM -> SPM6 merge table for a model's class count (18: v0.3, 9: v0.4), or null. */
+inline const int8_t* spm6_map(int64_t num_classes) {
+    return num_classes == 18 ? SIAM18_TO_SPM6 : (num_classes == 9 ? SIAM9_TO_SPM6 : nullptr);
+}
 constexpr int8_t  SPM6_AIR_CHANNEL = 5;   /**< background equivalent in SPM order */
 /**
  * The --classes spm LABEL map's value of each SPM channel: air 0 (the background,

@@ -57,6 +57,7 @@ decomposition. Document this limitation in your docs.
 // just reports gpu_accum_supported()==false and the host path is used.
 #ifdef SIAMIZE_MNN_GPU_ACCUM
     #include "core/OpenCLBackend.hpp"
+    #include "core/TensorUtils.hpp"
 #endif
 
 #include <algorithm>
@@ -328,12 +329,17 @@ class MnnEngine final : public Engine {
     int64_t num_classes() const override {
         return mNumClasses;
     }
+    int64_t in_channels() const override {
+        return mInChannels;
+    }
 
     bool gpu_accum_supported() const override;
     bool gpu_accum_begin(const std::array<int64_t, 3>& full,
                          const float* gauss) override;
     void gpu_accum_tile(const float* tile,
-                        int64_t sz, int64_t sy, int64_t sx) override;
+                        int64_t sz, int64_t sy, int64_t sx,
+                        const uint8_t* labels = nullptr) override;
+    bool gpu_onehot_supported() const override;
     void gpu_accum_finish(float* logits_out) override;
     bool gpu_post_supported() const override;
     bool gpu_post_labels(const GpuPostLabels& post) override;
@@ -358,7 +364,9 @@ class MnnEngine final : public Engine {
 
     std::array<int64_t, 3> mPatch;
     int64_t mNumClasses = 0;
-    size_t mTileFloats = 0;
+    size_t mTileFloats = 0;     ///< input floats per tile: channels x patch voxels
+    size_t mPatchVoxels = 0;
+    int64_t mInChannels = 1;
     size_t mLogitFloats = 0;
 
     // Path to the MNN auto-tuning cache file (empty when caching is
@@ -384,6 +392,8 @@ class MnnEngine final : public Engine {
     std::unique_ptr<::cl::Buffer> mAccumBuf;   // [C * channelStride] fp32
     std::unique_ptr<::cl::Buffer> mGaussBuf;   // [Z*Y*X] fp32
     std::unique_ptr<::cl::Buffer> mPinnedBuf;  // CL_MEM_ALLOC_HOST_PTR staging
+    std::unique_ptr<::cl::Buffer> mLabBuf;     // cascade: the patch's previous labels (uint8)
+    std::shared_ptr<MNN::KernelWrap> mOnehotKernel;
     float* mPinnedPtr = nullptr;               // persistent map of mPinnedBuf
     std::array<int64_t, 3> mFull{0, 0, 0};     // padded (Z,Y,X)
     int64_t mChannelStride = 0;                // spatZ*spatY*spatX
@@ -659,8 +669,15 @@ MnnEngine::MnnEngine(const std::string& model_path,
         throw std::runtime_error("MNN: no input tensor in " + model_path);
     }
 
+    // Input channels as the model declares them (dim 1 is static in the
+    // exported ONNX; the spatial dims are dynamic).
+    {
+        const auto ishape = mInput->shape();
+        mInChannels = (ishape.size() == 5 && ishape[1] > 0) ? ishape[1] : 1;
+    }
+
     std::vector<int> tile_shape = {
-        1, 1,
+        1, static_cast<int>(mInChannels),
         static_cast<int>(patch_size[0]),
         static_cast<int>(patch_size[1]),
         static_cast<int>(patch_size[2]),
@@ -727,8 +744,9 @@ MnnEngine::MnnEngine(const std::string& model_path,
         throw std::runtime_error("MNN: failed to allocate host scratch tensors");
     }
 
-    mTileFloats = 1ULL * patch_size[0] * patch_size[1] * patch_size[2];
-    mLogitFloats = static_cast<size_t>(mNumClasses) * mTileFloats;
+    mPatchVoxels = 1ULL * patch_size[0] * patch_size[1] * patch_size[2];
+    mTileFloats = static_cast<size_t>(mInChannels) * mPatchVoxels;
+    mLogitFloats = static_cast<size_t>(mNumClasses) * mPatchVoxels;
 
     if (verbose) {
         const char* dev_name = "cpu";
@@ -998,6 +1016,15 @@ void MnnEngine::run_tile(const float* tile, float* logits) {
 //   out   index : c*(D*H*W)        + (d*H + h)*W + w                  [patch]
 //   accum index : c*channelStride  + ((sz+d)*spatY + sy+h)*spatX + sx+w  [vol]
 static const char* kSiamAccumSource = R"CLC(
+// cascade input: channels 1..C-1 of the (plain NCHW) network input are the
+// one-hot of the previous stage's labels; channel 0 (the image) is written by
+// the host
+__kernel void siam_onehot(__global const uchar* lab, __global float* in, const int n, const int C) {
+    const int i = get_global_id(0);
+    if (i >= n) return;
+    const int l = lab[i];
+    for (int c = 1; c < C; ++c) in[(long)c * n + i] = (l == c) ? 1.0f : 0.0f;
+}
 __kernel void siam_zero(__global float* buf, const int n) {
     const int i = get_global_id(0);
     if (i < n) buf[i] = 0.0f;
@@ -1259,7 +1286,7 @@ bool MnnEngine::gpu_accum_begin(const std::array<int64_t, 3>& full,
     const size_t accumFloats =
         static_cast<size_t>(mNumClasses) * mChannelStride;
     const size_t accumBytes = accumFloats * sizeof(float);
-    const size_t gaussBytes = mTileFloats * sizeof(float);
+    const size_t gaussBytes = mPatchVoxels * sizeof(float);
 
     cl_int err = CL_SUCCESS;
     mAccumBuf.reset(new ::cl::Buffer(mClRuntime->context(), CL_MEM_READ_WRITE,
@@ -1309,13 +1336,52 @@ bool MnnEngine::gpu_accum_begin(const std::array<int64_t, 3>& full,
     return true;
 }
 
+bool MnnEngine::gpu_onehot_supported() const {
+    // the session input must be a plain NCHW device buffer (the OpenCL
+    // BUFFER backend keeps NCHW tensors unpacked)
+    return mAccumActive && mInChannels > 1 && mInput && mInput->buffer().device != 0 &&
+           MNN::TensorUtils::getDescribe(mInput)->dimensionFormat == MNN_DATA_FORMAT_NCHW;
+}
+
 void MnnEngine::gpu_accum_tile(const float* tile,
-                               int64_t sz, int64_t sy, int64_t sx) {
+                               int64_t sz, int64_t sy, int64_t sx,
+                               const uint8_t* labels) {
     siam_mnn_clear_last_cl_error();
 
-    std::memcpy(mHostInput->host<float>(), tile, mTileFloats * sizeof(float));
-    if (!mInput->copyFromHostTensor(mHostInput.get())) {
-        throw std::runtime_error("MNN: copyFromHostTensor failed (gpu_accum)");
+    if (labels != nullptr) {
+        // compact cascade tile: the image channel straight into the device
+        // input, the labels expanded to the one-hot channels by siam_onehot
+        auto& q = mClRuntime->commandQueue();
+        ::cl::Buffer* inBuf = reinterpret_cast<::cl::Buffer*>(mInput->buffer().device);
+        if (!mLabBuf) {
+            mLabBuf.reset(new ::cl::Buffer(mClRuntime->context(), CL_MEM_READ_ONLY, mPatchVoxels));
+            mOnehotKernel = mClRuntime->buildKernelFromSource(kSiamAccumSource, "siam_onehot",
+                                                              std::set<std::string>{}, 1);
+            if (!mOnehotKernel) {
+                throw std::runtime_error("MNN: siam_onehot kernel build failed");
+            }
+        }
+        cl_int e = q.enqueueWriteBuffer(*inBuf, CL_TRUE, 0, mPatchVoxels * sizeof(float), tile);
+        if (e == CL_SUCCESS) {
+            e = q.enqueueWriteBuffer(*mLabBuf, CL_TRUE, 0, mPatchVoxels, labels);
+        }
+        if (e == CL_SUCCESS) {
+            auto& ok = mOnehotKernel->get();
+            ok.setArg(0, *mLabBuf);
+            ok.setArg(1, *inBuf);
+            ok.setArg(2, static_cast<int>(mPatchVoxels));
+            ok.setArg(3, static_cast<int>(mInChannels));
+            e = q.enqueueNDRangeKernel(ok, ::cl::NullRange, ::cl::NDRange((mPatchVoxels + 255) / 256 * 256),
+                                       ::cl::NDRange(256));
+        }
+        if (e != CL_SUCCESS) {
+            throw std::runtime_error("MNN: cascade input upload failed (CL " + std::to_string(e) + ")");
+        }
+    } else {
+        std::memcpy(mHostInput->host<float>(), tile, mTileFloats * sizeof(float));
+        if (!mInput->copyFromHostTensor(mHostInput.get())) {
+            throw std::runtime_error("MNN: copyFromHostTensor failed (gpu_accum)");
+        }
     }
 
     MNN::ErrorCode rerr = mInterpreter->runSession(mSession);
@@ -1400,8 +1466,30 @@ void MnnEngine::gpu_accum_finish(float* logits_out) {
             nullptr, nullptr, &err));
     }
     if (err != CL_SUCCESS || mPinnedPtr == nullptr) {
+        // no room for the pinned buffer (a tight GPU / host: the device
+        // allocation of this size is what failed): read back through a small
+        // pageable buffer in chunks instead -- slower, never fatal
+        mPinnedBuf.reset();
+        mPinnedPtr = nullptr;
+        const size_t chunk = std::min<size_t>(total, size_t(16) << 20);   // floats (64 MB)
+        std::vector<float> stage(chunk);
+
+        for (size_t i0 = 0; i0 < total; i0 += chunk) {
+            const size_t n = std::min(chunk, total - i0);
+            cl_int rerr = mClRuntime->commandQueue().enqueueReadBuffer(
+                *mAccumBuf, CL_TRUE, i0 * sizeof(float), n * sizeof(float), stage.data());
+            if (rerr != CL_SUCCESS) {
+                gpu_accum_release();
+                throw std::runtime_error("MNN: failed to read GPU accumulator back");
+            }
+            float* dst = logits_out + i0;
+            #pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
+                dst[i] += stage[i];
+            }
+        }
         gpu_accum_release();
-        throw std::runtime_error("MNN: pinned staging buffer for the GPU accumulator failed");
+        return;
     }
 
 
@@ -1450,7 +1538,8 @@ bool MnnEngine::gpu_accum_supported() const { return false; }
 bool MnnEngine::gpu_accum_begin(const std::array<int64_t, 3>&, const float*) {
     return false;
 }
-void MnnEngine::gpu_accum_tile(const float*, int64_t, int64_t, int64_t) {}
+void MnnEngine::gpu_accum_tile(const float*, int64_t, int64_t, int64_t, const uint8_t*) {}
+bool MnnEngine::gpu_onehot_supported() const { return false; }
 void MnnEngine::gpu_accum_finish(float*) {}
 bool MnnEngine::gpu_post_supported() const { return false; }
 bool MnnEngine::gpu_post_labels(const GpuPostLabels&) { return false; }

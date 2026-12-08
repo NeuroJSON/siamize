@@ -206,7 +206,7 @@ input gather, not the MMA rate, is the limit. One fold on kwong, end to end: TIT
 2080 SUPER 26.4 -> 14.3 s, RTX 4090 12.0 -> 9.1 s, RTX 5090 11.4 -> 9.0 s; 88-142 of 8.4M voxels change
 label, per-label Dice >= 0.9998.
 
-# fp16 Conv3D weights (`v3.5-gpu-opt4`, siamize's default `MNN_REF`)
+# fp16 Conv3D weights (`v3.5-gpu-opt4`)
 
 | Change | Detail |
 |---|---|
@@ -218,3 +218,35 @@ label, per-label Dice >= 0.9998.
 SIAM folds 0-4: 566 -> 283 MB each, 0 of 141M weights changed (the `.mnn` came from the fp16 ONNX);
 gzipped 120-134 -> 93-104 MB. Labels identical to the fp32 files on OpenCL (TITAN V, RTX 5090) and the CPU
 backend. RTX 5090 end to end 4.5 -> 3.6 s (session setup 1.40 -> 0.66 s).
+
+# Native InstanceNorm and the SIAM v0.4 cascade (`v3.5-gpu-opt5`, siamize's default `MNN_REF`)
+
+Two commits on top of the fork's `pz-fast-weight-pack` branch (branch `siam-v04`, tag `v3.5-gpu-opt5`).
+
+| Change | Detail |
+|---|---|
+| converter | `MNN_INSTANCENORM_NATIVE=1`: ONNX `InstanceNormalization` becomes one `InstanceNorm` op (one input, statistics computed at run time; gamma / beta in its `BatchNorm` parameter) on the NC4HW4 layout, instead of Reshape -> LayerNorm -> Reshape -> Scale. The two reshapes were layout copies (Raster) to NCHW and back around every normalization: 62 % of the non-convolution GPU time of SIAM. A ReLU / LeakyReLU that is the norm's only consumer is folded in (`BatchNorm.Adata = {slope}`, new `FuseInstanceNormReLU` merge). |
+| CPU | `CPUInstanceNorm`: the one-input form (two-pass mean / variance in double, fused slope); always built (was `MNN_SUPPORT_DEPRECATED_OP` only). |
+| OpenCL | `InstanceNormBufExecution` + `instancenorm_buf.cl`: per-channel-block chunk statistics (Welford merge), then one fused normalize-scale-shift(-LeakyReLU) pass, NC4HW4 in and out. |
+| Conv3D (tensor cores) | Cin not a multiple of 32 (>= 8) zero-padded (`TC_PAD_CIN`, compiled only for those layers: the guard slows the others 2x); an NCHW-input variant (`TC_NCHW_IN`) for a network's first convolution, which reads the planar input in place. The v0.4 cascade's 9-channel stem: 12.2 -> 3.1 ms per 192^3 tile on an RTX 5090. |
+
+Not done: Vulkan has no native InstanceNorm yet, so a model converted with
+`MNN_INSTANCENORM_NATIVE=1` runs those ops on the CPU backend under `-c vulkan`;
+convert without it for Vulkan.
+
+SIAM v0.4 cascade, fold 0, kwong, RTX 5090 (MNN OpenCL, fp16 weights), warm runs:
+
+| Step | Time |
+|---|---|
+| first working port | 10.7 s |
+| parallel one-hot gather, second-stage model parsed ahead (siamize) | 10.5 s |
+| native InstanceNorm | 8.7 s |
+| tensor cores for the 9-channel NCHW stem | 8.4 s |
+| fused LeakyReLU | 8.2 s |
+| one-hot cascade input expanded on the GPU (siamize) | 7.5 s |
+| engines built ahead in the background (siamize) | 6.3 s |
+| no copy of unpadded volumes, parallel coverage (siamize) | 6.0 s |
+
+Labels: identical at every step except the tensor-core stem (1 voxel of 8.4M).
+SIAM v0.3 reconverted with the native InstanceNorm: 3.0 -> 2.6 s (71 of 8.4M
+voxels change).

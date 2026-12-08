@@ -122,6 +122,8 @@ jdata volume_array(const std::vector<T>& v, const std::vector<int64_t>& shape) {
 
     Two presets are emitted today:
 
+      - SIAM v0.4 (9 classes, CUSTOM_N AND num_classes == 9): its tissue
+        classes (background, GM, Thal, deep_nuclei, WM, Cereb, CSF, Skull, Head).
       - SIAM v0.3 (18 classes, when class_set == CUSTOM_N AND
         num_classes == 18): the SIAM tissue dictionary from
         label_siamV03_.json (Background, GM, WM, CSF, CSFv, CerGM,
@@ -210,6 +212,23 @@ jdata build_label_table(ClassSet class_set, int num_classes, bool tpm = false) {
         add(15, "Skull",       "Skull",                            "Skull",      0.900f, 0.850f, 0.550f, 1.0f);
         add(16, "Head",        "Extracranial soft tissue",         "Head",       0.950f, 0.750f, 0.650f, 1.0f);
         add(17, "Anomalies",   "Anomalies",                        "Anomalies",  1.000f, 0.000f, 1.000f, 1.0f);
+        return tbl;
+    }
+
+    if (class_set == ClassSet::CUSTOM_N && num_classes == 9) {
+        // SIAM v0.4 tissue classes (Dataset782 dataset.json); colors as the
+        // v0.3 classes they merge. Cereb is the whole cerebellum, GM includes
+        // amygdala and hippocampus, deep_nuclei the basal ganglia.
+        //   id  Label         Name                               SIAMLabel
+        add( 0, "Background",  "Background",                       "background",  0.000f, 0.000f, 0.000f, 0.0f);
+        add( 1, "GM",          "Cerebral gray matter",             "GM",          0.700f, 0.700f, 0.700f, 1.0f);
+        add( 2, "Thalamus",    "Thalamus",                         "Thal",        0.800f, 0.400f, 0.300f, 1.0f);
+        add( 3, "DeepNuclei",  "Deep gray nuclei (basal ganglia)", "deep_nuclei", 0.950f, 0.600f, 0.100f, 1.0f);
+        add( 4, "WM",          "Cerebral white matter",            "WM",          0.950f, 0.950f, 0.950f, 1.0f);
+        add( 5, "Cerebellum",  "Cerebellum",                       "Cereb",       0.550f, 0.550f, 0.550f, 1.0f);
+        add( 6, "CSF",         "Cerebrospinal fluid",              "CSF",         0.000f, 0.600f, 0.900f, 1.0f);
+        add( 7, "Skull",       "Skull",                            "Skull",       0.900f, 0.850f, 0.550f, 1.0f);
+        add( 8, "Head",        "Extracranial soft tissue",         "Head",        0.950f, 0.750f, 0.650f, 1.0f);
         return tbl;
     }
 
