@@ -509,8 +509,8 @@ static jdata merged_label_table(ClassSet class_set, int num_classes) {
     return t;
 }
 
-std::string label_table_json(ClassSet class_set, int num_classes, bool dk_merged) {
-    const jdata t = dk_merged ? merged_label_table(class_set, num_classes) : build_label_table(class_set, num_classes);
+std::string label_table_json(ClassSet class_set, int num_classes, bool dk_merged, bool tpm) {
+    const jdata t = dk_merged ? merged_label_table(class_set, num_classes) : build_label_table(class_set, num_classes, tpm);
     return t.empty() ? std::string() : jdata::object({{"LabelTable", t}}).dump();
 }
 

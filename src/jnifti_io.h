@@ -145,9 +145,11 @@ NiftiImage load_jnifti_ras(const std::string& path);
  * and RGBA per label); save_nifti_labels stores it in a NIfTI-1 extension.
  *
  * @param  dk_merged  add the DK regions at DK_MERGE_OFFSET + DK index (--parcel-merge)
+ * @param  tpm        keyed by the 4-D TPM's channels (SPM: their order differs
+ *                    from the label map's values)
  * @return the JSON, or empty for a label set without a table
  */
-std::string label_table_json(ClassSet class_set, int num_classes, bool dk_merged = false);
+std::string label_table_json(ClassSet class_set, int num_classes, bool dk_merged = false, bool tpm = false);
 
 }  // namespace siam
 

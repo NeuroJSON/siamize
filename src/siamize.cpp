@@ -980,7 +980,14 @@ static void write_parcel(const std::string& output_path, const std::string& out_
     \return       0 on success, 1 on a runtime failure (std::exception),
                   2 on a bad-CLI error
 */
-int main(int argc, char** argv) {
+// the Python module compiles this file with -DSIAMIZE_CLI_MAIN=siamize_cli_main (its
+// `siamize` command); a plain build keeps main()
+#ifndef SIAMIZE_CLI_MAIN
+#define SIAMIZE_CLI_MAIN main
+#else
+int SIAMIZE_CLI_MAIN(int argc, char** argv);
+#endif
+int SIAMIZE_CLI_MAIN(int argc, char** argv) {
     // Surface an uncaught C++ exception as a clean one-line error + exit(1),
     // instead of the default std::terminate -> abort(). On Windows abort()
     // pops a "Fatal program exit requested" dialog / Windows Error Reporting

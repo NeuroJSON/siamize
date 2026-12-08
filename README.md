@@ -20,6 +20,7 @@
   - [Optional: MNN backend (vendor-neutral GPU)](#optional-mnn-backend-vendor-neutral-gpu)
 - [Docker](#docker)
 - [MATLAB / GNU Octave bindings](#matlab--gnu-octave-bindings)
+- [Python module](#python-module)
 - [Layers, in dependency order](#layers-in-dependency-order)
 - [Footprint](#footprint)
 - [Platforms](#platforms)
@@ -904,7 +905,8 @@ docker push openjdata/siamize:v2026.6   # -> https://hub.docker.com/r/openjdata/
 The same inference pipeline is callable from MATLAB and Octave through a
 thin MEX (`siamex.mex*`) wrapped by a pure-MATLAB dispatcher
 (`matlab/siamize.m`). MEX and CLI predictions are bit-identical (they
-share the `siamize_core` C++ sources).
+share the `siamize_core` C++ sources; the in-memory pipeline is
+`src/segment.cpp`, shared with the Python module).
 
 ### Build
 
@@ -1015,6 +1017,30 @@ second and require no ORT or weight files. They cover argument-form
 dispatch, default-affine math, model-spec parsing, file-in/file-out
 across the four extensions, source-header preservation, and the error
 paths. CI runs the same suite on both Octave and MATLAB legs.
+
+## Python module
+
+`pip install siamize` gives the same pipeline as the MEX (`src/segment.cpp`) on MNN, with OpenCL
+(any GPU vendor) and the CPU. It also installs the `siamize` command line program. See
+[python/README.md](python/README.md).
+
+```python
+import siamize
+nii = siamize.segment("t1.nii.gz", "seg.nii.gz", siam=0.4)   # a jnifti dict; also saved
+labels = nii["NIFTIData"]                                      # uint8 (X, Y, Z) on the input grid
+tpm = siamize.segment("t1.bnii", range(5), tpm=True)["NIFTIData"]   # float32 (X, Y, Z, C)
+```
+
+`siamize.segment()` follows `matlab/siamize.m`: the same inputs (a file, a jnifti, or an array and
+its affine), `outputfile` and models arguments, options (`compute`, `gpu` 0-based, `classes='spm'`,
+`tpm`, `upsample`, `parcel`, ..., case-insensitive), and outputs (a jnifti with the input's header
+and the LabelTable, plus `dk` with `parcel='dk'`). Files go through jdata. On the kwong scan (TITAN V) it returns the CLI's labels exactly, at the
+CLI's speed: 7.5 s for v0.3 and 19.2 s for the v0.4 cascade.
+
+To build it from a checkout, run `pip install .`. A missing `third_party/mnn` is built first with
+`scripts/fetch_mnn.sh`, which takes about 15-20 minutes. The wheels are built by
+`.github/workflows/wheels.yml` (cibuildwheel: Linux x86_64 manylinux_2_28, macOS arm64, Windows
+x64, CPython 3.9-3.14). The workflow uploads them to PyPI for `v*` tags.
 
 ## Layers, in dependency order
 

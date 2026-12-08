@@ -1,0 +1,81 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "pybind11>=2.12"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "siamize"
+dynamic = ["version"]
+description = "SIAM head and brain MRI segmentation in native C++: OpenCL GPU (any vendor) or CPU through MNN, SIAM v0.3 and the v0.4 cascade"
+readme = "python/README.md"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Qianqian Fang" }]
+dependencies = ["numpy", "jdata>=0.9.7", "bjdata>=0.6"]
+keywords = ["mri", "segmentation", "brain", "head", "nnunet", "siam", "neuroimaging", "opencl", "gpu", "neurojson"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+    "Topic :: Scientific/Engineering :: Image Processing",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "License :: OSI Approved :: Apache Software License",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+siamize = "siamize:main"
+
+[project.urls]
+Homepage = "https://github.com/NeuroJSON/siamize"
+Repository = "https://github.com/NeuroJSON/siamize"
+Issues = "https://github.com/NeuroJSON/siamize/issues"
+Documentation = "https://github.com/NeuroJSON/siamize/blob/main/python/README.md"
+
+[tool.scikit-build]
+cmake.version = ">=3.16"
+build-dir = "build-wheel/{wheel_tag}"
+wheel.packages = ["python/siamize"]
+sdist.exclude = ["build*", "third_party/mnn", "third_party/mnn-build", "third_party/onnxruntime*",
+                 "tests/*.nii.gz", "matlab/*.mex*", "docker", ".github"]
+
+[tool.scikit-build.metadata.version]
+provider = "scikit_build_core.metadata.regex"
+input = "VERSION"
+regex = '(?P<value>[0-9][0-9.]*[0-9a-z.]*)'
+
+[tool.scikit-build.cmake.define]
+SIAMIZE_BACKEND = "mnn"
+SIAMIZE_STATIC_LINK = "ON"
+
+[tool.cibuildwheel]
+build = "cp39-* cp310-* cp311-* cp312-* cp313-* cp314-*"
+skip = "*-musllinux_* *-win32 *-manylinux_i686"
+build-verbosity = 1
+test-command = "python {project}/python/tests/smoke.py"
+# numpy's wheels need glibc 2.28: so do these
+manylinux-x86_64-image = "manylinux_2_28"
+
+[tool.cibuildwheel.linux]
+# MNN, built once per container, from the NeuroJSON/MNN tag scripts/fetch_mnn.sh pins
+before-all = "(command -v unzip || dnf install -y unzip || yum install -y unzip) && MNN_STATIC=1 MNN_OPENCL=1 bash scripts/fetch_mnn.sh"
+
+[tool.cibuildwheel.macos]
+archs = ["arm64"]
+environment = { MACOSX_DEPLOYMENT_TARGET = "14.0" }
+
+[tool.cibuildwheel.windows]
+# OpenMP (vcomp140.dll) comes with the wheel
+before-build = "pip install delvewheel"
+repair-wheel-command = "delvewheel repair -w {dest_dir} {wheel}"

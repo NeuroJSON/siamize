@@ -31,6 +31,17 @@ option(SIAMIZE_BUILD_OCTAVE_MEX
     "Build the GNU Octave MEX wrapper via mkoctfile. Auto-skipped if mkoctfile \
 is not found." OFF)
 
+option(SIAMIZE_BUILD_PYTHON
+    "Build the Python module (python/siamize_python.cpp, pybind11); on by itself \
+in a pip / scikit-build-core build (pyproject.toml)" OFF)
+if(SKBUILD)
+    set(SIAMIZE_BUILD_PYTHON ON)
+endif()
+
+# the version (VERSION), for the Python module and the shared pipeline's log line
+file(STRINGS ${CMAKE_SOURCE_DIR}/VERSION SIAMIZE_VERSION LIMIT_COUNT 1)
+string(STRIP "${SIAMIZE_VERSION}" SIAMIZE_VERSION)
+
 # Inference backend selection (build-time, exclusive). "ort" is the
 # default and links ONNX Runtime; "mnn" links MNN (with the int64
 # patches from tools/mnn_probe/patches/ for SIAM-class workloads).
@@ -113,6 +124,18 @@ endif()
 # 3.5.0 silently produces wrong logits on SIAM-class workloads.
 set(MNN_ROOT ${CMAKE_SOURCE_DIR}/third_party/mnn)
 set(MNN_LIB_DIR ${MNN_ROOT}/lib)
+# a pip build from the source distribution: build MNN first (scripts/fetch_mnn.sh,
+# static, with OpenCL; ~15-20 min once), unless it is staged already
+if(SKBUILD AND SIAMIZE_BACKEND STREQUAL "mnn" AND NOT EXISTS ${MNN_ROOT}/include/MNN/Interpreter.hpp)
+    find_program(SIAMIZE_BASH NAMES bash REQUIRED)
+    message(STATUS "siamize: building MNN with scripts/fetch_mnn.sh")
+    execute_process(COMMAND ${CMAKE_COMMAND} -E env MNN_STATIC=1 MNN_OPENCL=1
+                            ${SIAMIZE_BASH} ${CMAKE_SOURCE_DIR}/scripts/fetch_mnn.sh
+                    RESULT_VARIABLE _fetch_mnn_rc)
+    if(NOT _fetch_mnn_rc EQUAL 0)
+        message(FATAL_ERROR "scripts/fetch_mnn.sh failed (${_fetch_mnn_rc})")
+    endif()
+endif()
 if(SIAMIZE_BACKEND STREQUAL "mnn")
     if(NOT EXISTS ${MNN_ROOT}/include/MNN/Interpreter.hpp)
         message(FATAL_ERROR
@@ -323,6 +346,19 @@ elseif(SIAMIZE_BACKEND STREQUAL "mnn")
         endif()
     endif()
 
+    # A pip build: the MNN source tree scripts/fetch_mnn.sh built the staged
+    # libMNN.a from (third_party/mnn-build/MNN-<ref>, the ref in the stage's
+    # .fetch_mnn_config), for the GPU accumulator below.
+    # (not with MSVC yet: the accumulator has not been built there)
+    if(SKBUILD AND NOT MSVC AND NOT SIAMIZE_MNN_SRC AND EXISTS ${MNN_ROOT}/.fetch_mnn_config)
+        file(READ ${MNN_ROOT}/.fetch_mnn_config _mnn_stamp)
+        string(REGEX MATCH "ref=([^ \n]+)" _ref_match "${_mnn_stamp}")
+        set(_mnn_src_guess ${CMAKE_SOURCE_DIR}/third_party/mnn-build/MNN-${CMAKE_MATCH_1})
+        if(_ref_match AND EXISTS ${_mnn_src_guess}/source/backend/opencl/core/OpenCLBackend.hpp)
+            set(SIAMIZE_MNN_SRC ${_mnn_src_guess})
+        endif()
+    endif()
+
     # Optional GPU-side sliding accumulator (engine_mnn.cpp gpu_accum_*).
     # It runs a custom OpenCL kernel on MNN's own command queue to fold each
     # tile's logits into a device-resident full-volume buffer, eliminating the
@@ -347,6 +383,14 @@ elseif(SIAMIZE_BACKEND STREQUAL "mnn")
             ${SIAMIZE_MNN_SRC}/schema/current
         )
         target_compile_definitions(siamize PRIVATE SIAMIZE_MNN_GPU_ACCUM)
+        # (the MEX targets take the same: GPU accumulation / post-processing)
+        set(SIAMIZE_MNN_PRIVATE_INCS
+            ${SIAMIZE_MNN_SRC}/source/backend/opencl
+            ${SIAMIZE_MNN_SRC}/source
+            ${SIAMIZE_MNN_SRC}/3rd_party/OpenCLHeaders
+            ${SIAMIZE_MNN_SRC}/3rd_party/flatbuffers/include
+            ${SIAMIZE_MNN_SRC}/3rd_party/half
+            ${SIAMIZE_MNN_SRC}/schema/current)
         message(STATUS
             "siamize: GPU sliding accumulator ENABLED (MNN src: ${SIAMIZE_MNN_SRC})")
     endif()
@@ -516,9 +560,45 @@ else()
     )
 endif()
 
+# ---- Python module -----------------------------------------------------------
+# siamize._siamize: the shared pipeline (src/segment.cpp) for siamize.segment()
+# and the whole command line program (siamize.cpp, its main() renamed) for the
+# `siamize` command. It takes the CLI target's include directories, definitions,
+# options and libraries (MNN, OpenMP, the static C++ runtime), so the platform
+# logic above stays in one place. A pip build (pyproject.toml) makes only this.
+if(SIAMIZE_BUILD_PYTHON)
+    if(NOT pybind11_FOUND)
+        find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
+        if(NOT pybind11_DIR)
+            execute_process(COMMAND ${Python_EXECUTABLE} -m pybind11 --cmakedir
+                            OUTPUT_VARIABLE pybind11_DIR OUTPUT_STRIP_TRAILING_WHITESPACE)
+        endif()
+        find_package(pybind11 CONFIG REQUIRED)
+    endif()
+    pybind11_add_module(siamize_python MODULE python/siamize_python.cpp src/segment.cpp ${SIAMIZE_SOURCES})
+    set_target_properties(siamize_python PROPERTIES OUTPUT_NAME _siamize)
+    target_include_directories(siamize_python PRIVATE $<TARGET_PROPERTY:siamize,INCLUDE_DIRECTORIES>)
+    target_compile_definitions(siamize_python PRIVATE $<TARGET_PROPERTY:siamize,COMPILE_DEFINITIONS>
+        SIAMIZE_CLI_MAIN=siamize_cli_main SIAMIZE_VERSION_STR="${SIAMIZE_VERSION}")
+    target_compile_options(siamize_python PRIVATE $<TARGET_PROPERTY:siamize,COMPILE_OPTIONS>)
+    # (but not a static libgomp.a, which is not position independent: the shared
+    # libgomp instead, which auditwheel puts in the wheel)
+    target_link_libraries(siamize_python PRIVATE
+        $<FILTER:$<TARGET_PROPERTY:siamize,LINK_LIBRARIES>,EXCLUDE,libgomp\.a$>)
+    if(GOMP_STATIC_LIB AND OpenMP_CXX_FOUND)
+        target_link_libraries(siamize_python PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+    target_link_options(siamize_python PRIVATE $<TARGET_PROPERTY:siamize,LINK_OPTIONS>)
+    if(SKBUILD)
+        set_target_properties(siamize PROPERTIES EXCLUDE_FROM_ALL ON)
+        install(TARGETS siamize_python LIBRARY DESTINATION siamize)
+    endif()
+endif()
+
 # ---- MATLAB MEX target ------------------------------------------------------
 set(_siamize_mex_sources
     src/siamize_mex.cpp
+    src/segment.cpp
     src/nifti_io.cpp
     src/orient.cpp
     src/preprocess.cpp
@@ -609,6 +689,16 @@ if(SIAMIZE_BUILD_MATLAB_MEX)
             endif()
         else()  # SIAMIZE_BACKEND=mnn
             target_compile_definitions(siamize_mex PRIVATE SIAMIZE_HAS_MNN)
+            # the CL-error accessors and the GPU accumulator, as the CLI
+            get_target_property(_cli_defs siamize COMPILE_DEFINITIONS)
+            foreach(_d SIAMIZE_MNN_HAS_CLERR SIAMIZE_MNN_GPU_ACCUM)
+                if(_d IN_LIST _cli_defs)
+                    target_compile_definitions(siamize_mex PRIVATE ${_d})
+                endif()
+            endforeach()
+            if(SIAMIZE_MNN_PRIVATE_INCS)
+                target_include_directories(siamize_mex PRIVATE ${SIAMIZE_MNN_PRIVATE_INCS})
+            endif()
             if(MNN_STATIC_LIB)
                 # Static libMNN.a: link by absolute path so the linker
                 # rule doesn't prefer a sibling .so. Add system libs
@@ -804,6 +894,16 @@ if(SIAMIZE_BUILD_OCTAVE_MEX)
             endif()
         else()  # SIAMIZE_BACKEND=mnn
             set(_oct_cxxflags "${_oct_cxxflags} -DSIAMIZE_HAS_MNN")
+            # the CL-error accessors and the GPU accumulator, as the CLI
+            get_target_property(_cli_defs siamize COMPILE_DEFINITIONS)
+            foreach(_d SIAMIZE_MNN_HAS_CLERR SIAMIZE_MNN_GPU_ACCUM)
+                if(_d IN_LIST _cli_defs)
+                    set(_oct_cxxflags "${_oct_cxxflags} -D${_d}")
+                endif()
+            endforeach()
+            foreach(_i IN LISTS SIAMIZE_MNN_PRIVATE_INCS)
+                list(APPEND _oct_extra_flags "-I${_i}")
+            endforeach()
         endif()
 
         # OpenMP flag is compiler-dependent. Linux GCC accepts plain
@@ -892,4 +992,5 @@ message(STATUS "  build type:       ${CMAKE_BUILD_TYPE}")
 message(STATUS "  OpenMP:           ${OpenMP_CXX_FOUND}")
 message(STATUS "  MATLAB MEX:       ${SIAMIZE_BUILD_MATLAB_MEX}")
 message(STATUS "  Octave MEX:       ${SIAMIZE_BUILD_OCTAVE_MEX}")
+message(STATUS "  Python module:    ${SIAMIZE_BUILD_PYTHON}")
 message(STATUS "")
