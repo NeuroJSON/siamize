@@ -140,7 +140,15 @@ if [[ ! -d "$SRC_DIR" ]]; then
     # that Info-ZIP cannot create on macOS/APFS or Windows -- the write
     # fails and unzip aborts with exit code 50. Dropping apps/ sidesteps
     # that and trims the extracted tree. (-x patterns before -d exdir.)
-    unzip -q "$ZIP_PATH" -x '*/apps/*' -d "$MNN_BUILD"
+    # The Windows runner image no longer ships unzip; use 7-Zip there.
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -q "$ZIP_PATH" -x '*/apps/*' -d "$MNN_BUILD"
+    elif command -v 7z >/dev/null 2>&1; then
+        7z x -y -bd "$ZIP_PATH" -o"$MNN_BUILD" '-xr!apps' >/dev/null
+    else
+        echo "[fetch_mnn] neither unzip nor 7z is available" >&2
+        exit 1
+    fi
     if [[ ! -d "$SRC_DIR" ]]; then
         # Try variants GitHub may use: MNN-<tag>, MNN-<tag-with-v-stripped>
         for d in "$MNN_BUILD"/MNN-*/; do
