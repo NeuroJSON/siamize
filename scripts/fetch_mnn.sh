@@ -141,10 +141,13 @@ if [[ ! -d "$SRC_DIR" ]]; then
     # fails and unzip aborts with exit code 50. Dropping apps/ sidesteps
     # that and trims the extracted tree. (-x patterns before -d exdir.)
     # The Windows runner image no longer ships unzip; use 7-Zip there.
+    # Outside apps/, the archive's one symlink is flatbuffers'
+    # docs/source/CONTRIBUTING.md -> ../../CONTRIBUTING.md: 7-Zip refuses
+    # it as a "dangerous link path" (exit code 2); it is not needed.
     if command -v unzip >/dev/null 2>&1; then
-        unzip -q "$ZIP_PATH" -x '*/apps/*' -d "$MNN_BUILD"
+        unzip -q "$ZIP_PATH" -x '*/apps/*' '*/3rd_party/flatbuffers/docs/*' -d "$MNN_BUILD"
     elif command -v 7z >/dev/null 2>&1; then
-        7z x -y -bd "$ZIP_PATH" -o"$MNN_BUILD" '-xr!apps' >/dev/null
+        7z x -y -bd "$ZIP_PATH" -o"$MNN_BUILD" '-xr!apps' '-xr!CONTRIBUTING.md' >/dev/null
     else
         echo "[fetch_mnn] neither unzip nor 7z is available" >&2
         exit 1
