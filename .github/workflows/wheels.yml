@@ -3,7 +3,7 @@ name: wheels
 # Python wheels of siamize (MNN backend, OpenCL + CPU; cibuildwheel, settings in
 # pyproject.toml's [tool.cibuildwheel]) and the source distribution: on demand, on a
 # push to main that touches the Python module, and for version tags, which also
-# upload them to PyPI (the upload job; as jdai and pybj)
+# upload them to PyPI (the upload job, by Trusted Publishing)
 on:
   workflow_dispatch:
   push:
@@ -81,6 +81,14 @@ jobs:
     needs: [wheels, sdist]
     if: ${{ startsWith(github.ref, 'refs/tags/v') && github.actor == 'fangq' && github.repository == 'NeuroJSON/siamize' && github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
+    # PyPI Trusted Publishing (OIDC, no API token): PyPI's publisher for siamize names
+    # this repository, this workflow (wheels.yml) and this environment (pypi)
+    environment:
+      name: pypi
+      url: https://pypi.org/p/siamize
+    permissions:
+      id-token: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -97,6 +105,5 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         if: ${{ steps.perform_pypi_upload_check.outputs.perform_pypi_upload == 1 }}
         with:
-          password: ${{ secrets.PYPI_API_TOKEN }}
           verbose: true
           skip-existing: true
