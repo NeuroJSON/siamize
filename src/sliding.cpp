@@ -71,10 +71,11 @@ namespace siam {
 
 // ---- engine prefetch -------------------------------------------------------
 // Engines built ahead of time (prefetch_engines), taken by the sliding window
-// that would otherwise build them: keyed by model path and patch.
+// that would otherwise build them: keyed by model path and patch. A multimap:
+// the same model may be listed more than once (-M 0,0), one engine each.
 namespace {
 std::mutex g_engine_mtx;
-std::map<std::string, std::future<std::unique_ptr<Engine>>> g_engine_futures;
+std::multimap<std::string, std::future<std::unique_ptr<Engine>>> g_engine_futures;
 std::condition_variable g_engine_cv;
 size_t g_engines_taken = 0;     // prefetched engines handed out so far
 
@@ -86,9 +87,10 @@ std::unique_ptr<Engine> take_prefetched_engine(const std::string& path, std::arr
     std::future<std::unique_ptr<Engine>> f;
     {
         std::lock_guard<std::mutex> lk(g_engine_mtx);
-        auto it = g_engine_futures.find(engine_key(path, patch));
+        const std::string key = engine_key(path, patch);
+        auto it = g_engine_futures.lower_bound(key);   // the first one queued: built first
 
-        if (it == g_engine_futures.end()) {
+        if (it == g_engine_futures.end() || it->first != key) {
             return nullptr;
         }
 
@@ -113,8 +115,13 @@ void prefetch_engines(const std::vector<std::pair<std::string, std::array<int64_
         std::lock_guard<std::mutex> lk(g_engine_mtx);
         base = g_engines_taken;
 
+        // replaces what an earlier, failed run may have left
+        for (const auto& it : items) {
+            g_engine_futures.erase(engine_key(it.first, it.second));
+        }
+
         for (size_t i = 0; i < items.size(); ++i) {
-            g_engine_futures[engine_key(items[i].first, items[i].second)] = (*promises)[i].get_future();
+            g_engine_futures.emplace(engine_key(items[i].first, items[i].second), (*promises)[i].get_future());
         }
     }
     std::thread([items, promises, intra_threads, device, tuning, verbose, base]() {
@@ -374,12 +381,12 @@ LogitsVolume sliding_window(const Volume& data,
     auto gauss = compute_gaussian(patch_size);
     siam::phase_mark("compute_gaussian");
 
-    // GPU post-processing (labels): one fold on one device, so the whole
-    // result lives in a single engine's device accumulator. The host logits
-    // volume (C x the padded grid, ~1 GB) is then never allocated, unless
-    // the engine turns out not to support it.
+    // GPU post-processing (labels): with one device the whole result, every
+    // fold's, lives in one device accumulator (handed from engine to engine).
+    // The host logits volume (C x the padded grid, ~1 GB) is then never
+    // allocated, unless the engine turns out not to support it.
     const bool want_post = gpu_post != nullptr && gpu_post->codes != nullptr &&
-                           model_paths.size() == 1 && device_tunings.size() <= 1;
+                           device_tunings.size() <= 1;
     bool post_done = false;
     LogitsVolume logits;
 
@@ -489,19 +496,27 @@ LogitsVolume sliding_window(const Volume& data,
         std::vector<uint8_t> lab_buf;         // cascade tile labels (device one-hot path)
         std::vector<float> pred_buf;          // host path only (allocated on first use)
         siam::phase_mark("worker: input/pred buffers");
+        std::unique_ptr<GpuAccum> carry;      // the folds' sum, between two engines
         std::unique_ptr<Engine> engine;
         bool use_gpu_accum = false;
         int64_t cur_fold = -1, ntile = 0;
         double t_gather = 0, t_run = 0, t_accum = 0;
 
-        // Under GPU accumulation, pull the fold's full-volume weighted logits
-        // back once and add them into the cross-fold host accumulator.
-        const auto close_fold = [&]() {
+        // Under GPU accumulation, leave the sum on the device for the next
+        // fold; after the last one (or if the engine can't), post-process it
+        // there or add it into the host accumulator.
+        const auto close_fold = [&](bool last) {
             if (engine && use_gpu_accum) {
                 auto _f0 = sclk::now();
+
+                if (!last) {
+                    carry = engine->gpu_accum_detach();
+                }
+
                 std::lock_guard<std::mutex> lk(accum_mtx);
 
-                if (want_post) {
+                // (not when part of the sum is on the host already)
+                if (last && want_post && logits.data.empty()) {
                     gpu_post->weights   = weights.data();
                     gpu_post->num_folds = static_cast<float>(n_folds);
                     gpu_post->padded    = {spatZ, spatY, spatX};
@@ -510,7 +525,7 @@ LogitsVolume sliding_window(const Volume& data,
                     post_done = engine->gpu_post_labels(*gpu_post);
                 }
 
-                if (!post_done) {
+                if (!post_done && !carry) {
                     if (logits.data.empty()) {
                         logits.resize(num_classes, spatZ, spatY, spatX);
                     }
@@ -575,12 +590,23 @@ LogitsVolume sliding_window(const Volume& data,
             // OpenCL, fp32, BUFFER mode): each tile's Gaussian-weighted logits
             // are accumulated on the GPU into a full-volume device buffer, so
             // the per-tile device->host readback and the host accumulate loop
-            // are replaced by one per-fold readback in close_fold(). Falls back
+            // are replaced by one readback in close_fold(). Falls back
             // to the host path if begin() fails (e.g. device alloc too big).
             // Accumulate on the device whenever the engine can (MNN OpenCL,
-            // fp32 BUFFER): one readback per fold (none with GPU post) instead
+            // fp32 BUFFER): one readback (none with GPU post) instead
             // of every tile's logits. A device accumulator too big for the GPU
             // fails begin() and keeps the host path.
+            if (carry && !engine->gpu_accum_adopt(carry)) {
+                std::lock_guard<std::mutex> lk(accum_mtx);
+
+                if (logits.data.empty()) {
+                    logits.resize(num_classes, spatZ, spatY, spatX);
+                }
+
+                carry->add_to(logits.data.data());
+                carry.reset();
+            }
+
             use_gpu_accum = (engine->gpu_accum_supported() || engine->gpu_post_supported()) &&
                             engine->gpu_accum_begin({spatZ, spatY, spatX}, gauss.data());
 
@@ -599,7 +625,7 @@ LogitsVolume sliding_window(const Volume& data,
 
         const auto run_one = [&](int64_t fi, int64_t ti) {
             if (fi != cur_fold) {
-                close_fold();
+                close_fold(false);
                 open_fold(fi);
             }
 
@@ -754,7 +780,7 @@ LogitsVolume sliding_window(const Volume& data,
             }
 
             siam::phase_mark("worker: model load + tiles");
-            close_fold();
+            close_fold(true);
             siam::phase_mark("worker: release engine");
         } catch (...) {
             errors[dev] = std::current_exception();

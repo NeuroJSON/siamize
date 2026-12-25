@@ -35,6 +35,7 @@ decomposition. Document this limitation in your docs.
 #ifdef SIAMIZE_HAS_MNN
 
 #include "engine.h"
+#include "mnn_graph.h"
 #include "siam_log.h"
 
 // Define MNN_USER_SET_DEVICE before including MNNSharedContext.h so the
@@ -83,9 +84,56 @@ namespace {
 // Models whose parse prefetch_model() started (one entry per path, taken
 // by the first engine built from it).
 std::mutex g_prefetch_mtx;
-std::map<std::string, std::shared_future<std::shared_ptr<MNN::Interpreter>>> g_prefetch;
+struct PrefetchedModel {
+    std::shared_future<std::shared_ptr<MNN::Interpreter>> model;
+    bool graph_opt;     ///< loaded through the graph optimizer
+};
+std::map<std::string, PrefetchedModel> g_prefetch;
 
-std::shared_ptr<MNN::Interpreter> take_prefetched_model(const std::string& path) {
+/// Does this engine configuration run the rewritten graph (mnn_graph.cpp)?
+/// Its ops have kernels in the OpenCL buffer backend. SIAMIZE_GRAPH_OPT=0
+/// keeps the file's graph, for comparison.
+bool use_graph_opt(MNNForwardType type, bool mnn_buffer) {
+#ifdef SIAMIZE_MNN_GRAPH_OPT
+    const char* e = std::getenv("SIAMIZE_GRAPH_OPT");
+    return type == MNN_FORWARD_OPENCL && mnn_buffer && !(e && e[0] == '0');
+#else
+    (void)type;
+    (void)mnn_buffer;
+    return false;
+#endif
+}
+
+/// Load a .mnn, with graph_opt rewriting its graph in memory first
+/// (mnn_graph.cpp: native InstanceNorm, fused residuals, NC4HW4 decoder), so
+/// the published files run as fast as reconverted ones.
+std::shared_ptr<MNN::Interpreter> load_model(const std::string& path, bool graph_opt) {
+#ifdef SIAMIZE_MNN_GRAPH_OPT
+
+    if (graph_opt) {
+        MnnModelBuffer buf;
+
+        if (read_mnn_model(path, size_t(8) << 20, buf)) {
+            const int removed = optimize_mnn_graph(buf);
+
+            if (std::getenv("SIAMIZE_PHASE")) {
+                fprintf(stderr, "[mnn-ctor] graph optimization: %d ops removed\n", removed);
+            }
+
+            return std::shared_ptr<MNN::Interpreter>(
+                       MNN::Interpreter::createFromOwnedBuffer(buf.data.release(), buf.size),
+                       MNN::Interpreter::destroy);
+        }
+    }
+
+#else
+    (void)graph_opt;
+#endif
+    return std::shared_ptr<MNN::Interpreter>(MNN::Interpreter::createFromFile(path.c_str()),
+                                             MNN::Interpreter::destroy);
+}
+
+std::shared_ptr<MNN::Interpreter> take_prefetched_model(const std::string& path, bool graph_opt) {
     std::shared_future<std::shared_ptr<MNN::Interpreter>> f;
     {
         std::lock_guard<std::mutex> lk(g_prefetch_mtx);
@@ -95,8 +143,13 @@ std::shared_ptr<MNN::Interpreter> take_prefetched_model(const std::string& path)
             return nullptr;
         }
 
-        f = it->second;
+        const bool usable = (it->second.graph_opt == graph_opt);
+        f = it->second.model;
         g_prefetch.erase(it);
+
+        if (!usable) {
+            return nullptr;
+        }
     }
     return f.get();
 }
@@ -211,7 +264,8 @@ std::string default_mnn_cache_path(MNNForwardType type,
                                    MNN::BackendConfig::PrecisionMode prec,
                                    const std::string& model_path = std::string(),
                                    int gpu_platform = 0,
-                                   int gpuid = 0) {
+                                   int gpuid = 0,
+                                   bool graph_opt = false) {
     namespace fs = std::filesystem;
 
     fs::path base;
@@ -269,7 +323,8 @@ std::string default_mnn_cache_path(MNNForwardType type,
         std::uintmax_t bytes = fs::file_size(model_path, mec);
 
         if (!mec) {
-            arch_tag = "-" + std::to_string(bytes / (1024 * 1024)) + "m";
+            // ("g": the graph as mnn_graph.cpp rewrites it has other ops to tune)
+            arch_tag = "-" + std::to_string(bytes / (1024 * 1024)) + (graph_opt ? "mg" : "m");
         }
     }
 
@@ -308,6 +363,28 @@ std::string default_mnn_cache_path(MNNForwardType type,
 }
 
 
+#ifdef SIAMIZE_MNN_GPU_ACCUM
+/// An OpenCL runtime without a session. MNN gives a new runtime the live
+/// context of its device, so holding one keeps the engines on one context.
+MNN::RuntimeInfo keep_runtime(bool chosen, int gpu_platform, int gpuid) {
+    MNN::BackendConfig bcfg;
+    MNNDeviceContext dev_ctx{};
+    MNN::ScheduleConfig cfg;
+
+    if (chosen) {
+        dev_ctx.platformId = static_cast<uint32_t>(gpu_platform);
+        dev_ctx.deviceId = static_cast<uint32_t>(gpuid);
+        bcfg.sharedContext = &dev_ctx;
+    }
+
+    bcfg.precision = MNN::BackendConfig::Precision_High;
+    cfg.type = MNN_FORWARD_OPENCL;
+    cfg.numThread = MNN_GPU_TUNING_NONE | MNN_GPU_MEMORY_BUFFER;
+    cfg.backendConfig = &bcfg;
+    return MNN::Interpreter::createRuntime({cfg});
+}
+#endif
+
 /// MNN-backed Engine. One Interpreter + one Session per fold. The
 /// patch shape is fixed at construction; sliding.cpp always calls
 /// run_tile() with that same shape.
@@ -340,6 +417,10 @@ class MnnEngine final : public Engine {
                         int64_t sz, int64_t sy, int64_t sx,
                         const uint8_t* labels = nullptr) override;
     bool gpu_onehot_supported() const override;
+#ifdef SIAMIZE_MNN_GPU_ACCUM
+    std::unique_ptr<GpuAccum> gpu_accum_detach() override;
+    bool gpu_accum_adopt(std::unique_ptr<GpuAccum>& prev) override;
+#endif
     void gpu_accum_finish(float* logits_out) override;
     bool gpu_post_supported() const override;
     bool gpu_post_labels(const GpuPostLabels& post) override;
@@ -347,6 +428,7 @@ class MnnEngine final : public Engine {
   private:
 #ifdef SIAMIZE_MNN_GPU_ACCUM
     void gpu_accum_release();
+    MNN::OpenCLRuntime* cl_runtime() const;
 #endif
     // MNN's Interpreter manages model storage; Session is per-execution
     // state (allocated buffers, op graphs). One per fold.
@@ -383,6 +465,8 @@ class MnnEngine final : public Engine {
     bool mBufferMode = false;
 
 #ifdef SIAMIZE_MNN_GPU_ACCUM
+    bool output_nc4() const;                   // layout of the output's device buffer
+
     // GPU sliding-accumulator state (one fold). All device objects live on
     // the OpenCL backend's own context/queue so the accumulate kernel runs
     // in-order right after each runSession, reading the output's NC4DHW4
@@ -391,10 +475,10 @@ class MnnEngine final : public Engine {
     std::shared_ptr<MNN::KernelWrap> mAccumKernel;
     std::unique_ptr<::cl::Buffer> mAccumBuf;   // [C * channelStride] fp32
     std::unique_ptr<::cl::Buffer> mGaussBuf;   // [Z*Y*X] fp32
-    std::unique_ptr<::cl::Buffer> mPinnedBuf;  // CL_MEM_ALLOC_HOST_PTR staging
     std::unique_ptr<::cl::Buffer> mLabBuf;     // cascade: the patch's previous labels (uint8)
     std::shared_ptr<MNN::KernelWrap> mOnehotKernel;
-    float* mPinnedPtr = nullptr;               // persistent map of mPinnedBuf
+    size_t mAdoptedFloats = 0;                 // size of an accumulator taken over from the last fold
+    MNN::RuntimeInfo mKeepRuntime;             // see ClAccum
     std::array<int64_t, 3> mFull{0, 0, 0};     // padded (Z,Y,X)
     int64_t mChannelStride = 0;                // spatZ*spatY*spatX
     bool mAccumActive = false;
@@ -426,12 +510,31 @@ MnnEngine::MnnEngine(const std::string& model_path,
 
     const bool _prof = std::getenv("SIAMIZE_PHASE") || std::getenv("SIAMIZE_OP_PROFILE");
     auto _c0 = std::chrono::steady_clock::now();
-    mInterpreter = take_prefetched_model(model_path);
+    const bool graph_opt = use_graph_opt(resolve_forward_type(device, false), mnn_buffer);
+#ifdef SIAMIZE_MNN_GPU_ACCUM
+    // Start OpenCL (the driver's initialization and the context, ~0.1 s) while
+    // the file is read; the session then finds the context there.
+    std::future<MNN::RuntimeInfo> keep;
+
+    if (resolve_forward_type(device, false) == MNN_FORWARD_OPENCL) {
+        const bool chosen = gpu_explicit || gpu_platform > 0 || gpuid > 0;
+        keep = std::async(std::launch::async, keep_runtime, chosen, gpu_platform, gpuid);
+    }
+
+#endif
+    mInterpreter = take_prefetched_model(model_path, graph_opt);
 
     if (!mInterpreter) {
-        mInterpreter.reset(MNN::Interpreter::createFromFile(model_path.c_str()),
-                           MNN::Interpreter::destroy);
+        mInterpreter = load_model(model_path, graph_opt);
     }
+
+#ifdef SIAMIZE_MNN_GPU_ACCUM
+
+    if (keep.valid()) {
+        mKeepRuntime = keep.get();
+    }
+
+#endif
 
     if (!mInterpreter) {
         throw std::runtime_error("MNN: failed to load model: " + model_path);
@@ -637,7 +740,7 @@ MnnEngine::MnnEngine(const std::string& model_path,
     mBufferMode  = mnn_buffer;
 
     mCachePath = default_mnn_cache_path(cfg.type, bcfg.precision, model_path,
-                                        gpu_platform, gpuid);
+                                        gpu_platform, gpuid, graph_opt);
 
     if (!mCachePath.empty()) {
         mInterpreter->setCacheFile(mCachePath.c_str());
@@ -650,6 +753,29 @@ MnnEngine::MnnEngine(const std::string& model_path,
 
     auto _s0 = std::chrono::steady_clock::now();
     mSession = mInterpreter->createSession(cfg);
+
+    if (mSession && cfg.type == MNN_FORWARD_OPENCL) {
+        // Without a usable OpenCL device MNN puts the session on the CPU. Start
+        // over with the CPU's settings (numThread above is a GPU mode) and the
+        // graph as it is in the file: the optimized one is for the GPU, and so
+        // is the accumulator, which would take the CPU backend for an OpenCL one.
+        int32_t backend = MNN_FORWARD_CPU;
+        mInterpreter->getSessionInfo(mSession, MNN::Interpreter::BACKENDS, &backend);
+
+        if (backend != MNN_FORWARD_OPENCL) {
+            siam::log_warn("[mnn] no usable OpenCL device; running on the CPU");
+            cfg.type = mForwardType = MNN_FORWARD_CPU;
+            cfg.numThread = std::max(1, intra_threads);
+            bcfg.sharedContext = nullptr;
+            mCachePath.clear();
+            mSession = nullptr;
+            mInterpreter = load_model(model_path, false);
+
+            if (mInterpreter) {
+                mSession = mInterpreter->createSession(cfg);
+            }
+        }
+    }
 
     if (!mSession) {
         throw std::runtime_error("MNN: createSession failed for " + model_path);
@@ -1029,6 +1155,28 @@ __kernel void siam_zero(__global float* buf, const int n) {
     const int i = get_global_id(0);
     if (i < n) buf[i] = 0.0f;
 }
+// the same for an NC4DHW4 output (see mnn_graph.cpp), four channels per item
+__kernel void siam_accum_nc4(
+    __global const float4* out,
+    __global const float*  gauss,
+    __global float*        accum,
+    const int  C, const int D, const int H, const int W,
+    const int  spatZ, const int spatY, const int spatX,
+    const int  channelStride, const int sz, const int sy, const int sx) {
+    const int w  = get_global_id(0);
+    const int h  = get_global_id(1);
+    const int g2 = get_global_id(2);   // 0..ceil(C/4)*D-1
+    const int cb = (C + 3) / 4;
+    if (w >= W || h >= H || g2 >= cb * D) return;
+    const int b = g2 / D, d = g2 - b * D, c = b * 4;
+    const long vox = ((long)d * H + h) * W + w;
+    const float4 v = out[(long)g2 * H * W + (long)h * W + w] * gauss[vox];
+    __global float* a = accum + (long)c * channelStride + ((long)(sz + d) * spatY + (sy + h)) * spatX + (sx + w);
+    a[0] += v.x;
+    if (c + 1 < C) a[channelStride] += v.y;
+    if (c + 2 < C) a[2 * (long)channelStride] += v.z;
+    if (c + 3 < C) a[3 * (long)channelStride] += v.w;
+}
 __kernel void siam_accum(
     __global const float* out,
     __global const float* gauss,
@@ -1227,12 +1375,6 @@ bool MnnEngine::gpu_post_labels(const GpuPostLabels& p) {
 }
 
 void MnnEngine::gpu_accum_release() {
-    if (mPinnedPtr) {
-        mClRuntime->commandQueue().enqueueUnmapMemObject(*mPinnedBuf, mPinnedPtr);
-        mClRuntime->commandQueue().finish();
-        mPinnedPtr = nullptr;
-    }
-    mPinnedBuf.reset();
     mAccumBuf.reset();
     mGaussBuf.reset();
     mAccumKernel.reset();
@@ -1248,7 +1390,7 @@ bool MnnEngine::gpu_accum_supported() const {
     // and the host accumulate loop, but it adds a per-fold setup cost
     // (~1.1 s: a full-volume device accumulator + a pinned host staging
     // buffer must be allocated and zeroed on each fold's fresh OpenCL
-    // context) plus one full-volume readback. On a strong host (this box:
+    // context; since then gpu_accum_detach / _adopt keep one across the folds) plus one full-volume readback. On a strong host (this box:
     // 64-core, the parallelized host accumulate is only ~0.5 s/fold) that
     // setup makes it a net ~0.6 s/fold LOSS. It is expected to WIN on hosts
     // where the host accumulate dominates (few CPU cores) or readback is
@@ -1262,6 +1404,10 @@ bool MnnEngine::gpu_accum_supported() const {
     return e && e[0] == '1';
 }
 
+bool MnnEngine::output_nc4() const {
+    return MNN::TensorUtils::getDescribe(mOutput)->dimensionFormat == MNN_DATA_FORMAT_NC4HW4;
+}
+
 bool MnnEngine::gpu_accum_begin(const std::array<int64_t, 3>& full,
                                 const float* gauss) {
     if (!gpu_accum_supported() && !gpu_post_supported()) return false;
@@ -1273,10 +1419,7 @@ bool MnnEngine::gpu_accum_begin(const std::array<int64_t, 3>& full,
                 std::chrono::steady_clock::now() - _b0).count());
     };
 
-    auto* bk = static_cast<MNN::OpenCL::OpenCLBackend*>(
-        const_cast<MNN::Backend*>(mInterpreter->getBackend(mSession, mOutput)));
-    if (!bk) return false;
-    mClRuntime = bk->getOpenCLRuntime();
+    mClRuntime = cl_runtime();
     if (!mClRuntime) return false;
 
     mFull = full;
@@ -1289,27 +1432,32 @@ bool MnnEngine::gpu_accum_begin(const std::array<int64_t, 3>& full,
     const size_t gaussBytes = mPatchVoxels * sizeof(float);
 
     cl_int err = CL_SUCCESS;
-    mAccumBuf.reset(new ::cl::Buffer(mClRuntime->context(), CL_MEM_READ_WRITE,
-                                     accumBytes, nullptr, &err));
-    if (err != CL_SUCCESS) {
-        mAccumBuf.reset();
-        siam::log_tag("mnn",
-                      "GPU accumulator alloc failed (%zu MB, CL %d); "
-                      "falling back to host accumulation",
-                      accumBytes >> 20, static_cast<int>(err));
-        return false;
+    if (mAccumBuf && mAdoptedFloats != accumFloats) {
+        throw std::runtime_error("MNN: the folds' accumulators differ in size");
     }
-    // Zero the accumulator (per fold) with a tiny kernel -- cl2.hpp's
-    // enqueueFillBuffer is gated out at MNN's configured CL version.
-    {
-        auto zk = mClRuntime->buildKernelFromSource(
-            kSiamAccumSource, "siam_zero", std::set<std::string>{}, 1);
-        if (zk) {
-            zk->get().setArg(0, *mAccumBuf);
-            zk->get().setArg(1, static_cast<int>(accumFloats));
-            mClRuntime->commandQueue().enqueueNDRangeKernel(
-                zk->get(), ::cl::NullRange, ::cl::NDRange(accumFloats),
-                ::cl::NullRange);
+    if (!mAccumBuf) {   // else: goes on with the previous folds' sum
+        mAccumBuf.reset(new ::cl::Buffer(mClRuntime->context(), CL_MEM_READ_WRITE,
+                                         accumBytes, nullptr, &err));
+        if (err != CL_SUCCESS) {
+            mAccumBuf.reset();
+            siam::log_tag("mnn",
+                          "GPU accumulator alloc failed (%zu MB, CL %d); "
+                          "falling back to host accumulation",
+                          accumBytes >> 20, static_cast<int>(err));
+            return false;
+        }
+        // Zero the accumulator (per fold) with a tiny kernel -- cl2.hpp's
+        // enqueueFillBuffer is gated out at MNN's configured CL version.
+        {
+            auto zk = mClRuntime->buildKernelFromSource(
+                kSiamAccumSource, "siam_zero", std::set<std::string>{}, 1);
+            if (zk) {
+                zk->get().setArg(0, *mAccumBuf);
+                zk->get().setArg(1, static_cast<int>(accumFloats));
+                mClRuntime->commandQueue().enqueueNDRangeKernel(
+                    zk->get(), ::cl::NullRange, ::cl::NDRange(accumFloats),
+                    ::cl::NullRange);
+            }
         }
     }
 
@@ -1324,7 +1472,7 @@ bool MnnEngine::gpu_accum_begin(const std::array<int64_t, 3>& full,
 
     bmark("after alloc+zero+gauss");
     mAccumKernel = mClRuntime->buildKernelFromSource(
-        kSiamAccumSource, "siam_accum", std::set<std::string>{}, 1);
+        kSiamAccumSource, output_nc4() ? "siam_accum_nc4" : "siam_accum", std::set<std::string>{}, 1);
     if (!mAccumKernel) {
         mAccumBuf.reset();
         mGaussBuf.reset();
@@ -1397,8 +1545,8 @@ void MnnEngine::gpu_accum_tile(const float* tile,
         throw std::runtime_error(msg.str());
     }
 
-    // The session output device buffer is plain channel-major fp32; bind it
-    // directly as the kernel's float* input.
+    // The session output device buffer, fp32: plain channel-major or, with
+    // the graph optimization, NC4DHW4.
     ::cl::Buffer* outBuf = reinterpret_cast<::cl::Buffer*>(mOutput->buffer().device);
     auto& k = mAccumKernel->get();
     int idx = 0;
@@ -1419,12 +1567,12 @@ void MnnEngine::gpu_accum_tile(const float* tile,
 
     // Enqueue on the backend's own (in-order) queue, so this runs strictly
     // after the inference kernels just enqueued by runSession. Global range
-    // is one element per (channel, voxel): (W, H, C*D).
+    // is one element per (channel or block of 4 channels, voxel): (W, H, C*D).
     cl_int qerr = mClRuntime->commandQueue().enqueueNDRangeKernel(
         k, ::cl::NullRange,
         ::cl::NDRange(static_cast<size_t>(mPatch[2]),
                       static_cast<size_t>(mPatch[1]),
-                      static_cast<size_t>(mPatch[0]) * mNumClasses),
+                      static_cast<size_t>(mPatch[0]) * (output_nc4() ? (mNumClasses + 3) / 4 : mNumClasses)),
         ::cl::NullRange);
     if (qerr != CL_SUCCESS) {
         std::ostringstream msg;
@@ -1433,53 +1581,40 @@ void MnnEngine::gpu_accum_tile(const float* tile,
     }
 }
 
-void MnnEngine::gpu_accum_finish(float* logits_out) {
-    if (!mAccumActive) return;
-    const bool tprof = std::getenv("SIAMIZE_GPU_ACCUM_TIME") != nullptr;
-    auto _tf0 = std::chrono::steady_clock::now();
-    mClRuntime->commandQueue().finish();
-    if (tprof) {
-        fprintf(stderr, "[gpu-accum-time] finish() queue drain: %.1f ms\n",
-                std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - _tf0).count());
-    }
-    auto _tf1 = std::chrono::steady_clock::now();
-
-    const size_t total =
-        static_cast<size_t>(mNumClasses) * static_cast<size_t>(mChannelStride);
+// Add a device accumulator of `total` floats into the host's.
+static void cl_accum_add_to_host(::cl::Context& ctx, ::cl::CommandQueue& q, ::cl::Buffer& accum,
+                                 size_t total, float* logits_out) {
     const size_t bytes = total * sizeof(float);
-    const size_t accumBytes = bytes;
     cl_int err = CL_SUCCESS;
 
-    // Pinned (page-locked) host staging buffer for the per-fold readback,
+    // Pinned (page-locked) host staging buffer for the readback,
     // allocated here rather than in begin() so a run post-processed on the
     // GPU (gpu_post_labels) never pays for it.
     // Reading the device accumulator into pinned memory DMAs at full PCIe
     // bandwidth (~10x faster than into a pageable std::vector on the NVIDIA
-    // ICD). Mapped once and kept resident for the fold.
-    mPinnedBuf.reset(new ::cl::Buffer(mClRuntime->context(),
+    // ICD).
+    std::unique_ptr<::cl::Buffer> pinned(new ::cl::Buffer(ctx,
                                       CL_MEM_ALLOC_HOST_PTR | CL_MEM_READ_WRITE,
-                                      accumBytes, nullptr, &err));
+                                      bytes, nullptr, &err));
+    float* mapped = nullptr;
     if (err == CL_SUCCESS) {
-        mPinnedPtr = static_cast<float*>(mClRuntime->commandQueue().enqueueMapBuffer(
-            *mPinnedBuf, CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, 0, accumBytes,
+        mapped = static_cast<float*>(q.enqueueMapBuffer(
+            *pinned, CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, 0, bytes,
             nullptr, nullptr, &err));
     }
-    if (err != CL_SUCCESS || mPinnedPtr == nullptr) {
+    if (err != CL_SUCCESS || mapped == nullptr) {
         // no room for the pinned buffer (a tight GPU / host: the device
         // allocation of this size is what failed): read back through a small
         // pageable buffer in chunks instead -- slower, never fatal
-        mPinnedBuf.reset();
-        mPinnedPtr = nullptr;
+        pinned.reset();
         const size_t chunk = std::min<size_t>(total, size_t(16) << 20);   // floats (64 MB)
         std::vector<float> stage(chunk);
 
         for (size_t i0 = 0; i0 < total; i0 += chunk) {
             const size_t n = std::min(chunk, total - i0);
-            cl_int rerr = mClRuntime->commandQueue().enqueueReadBuffer(
-                *mAccumBuf, CL_TRUE, i0 * sizeof(float), n * sizeof(float), stage.data());
+            cl_int rerr = q.enqueueReadBuffer(
+                accum, CL_TRUE, i0 * sizeof(float), n * sizeof(float), stage.data());
             if (rerr != CL_SUCCESS) {
-                gpu_accum_release();
                 throw std::runtime_error("MNN: failed to read GPU accumulator back");
             }
             float* dst = logits_out + i0;
@@ -1488,18 +1623,17 @@ void MnnEngine::gpu_accum_finish(float* logits_out) {
                 dst[i] += stage[i];
             }
         }
-        gpu_accum_release();
         return;
     }
-
 
     // DMA the channel-major device accumulator into pinned host memory
     // (full PCIe bandwidth), then add into the cross-fold accumulator (same
     // layout). Parallelized across the flat range.
-    const float* mapped = mPinnedPtr;
-    cl_int merr = mClRuntime->commandQueue().enqueueReadBuffer(
-        *mAccumBuf, CL_TRUE, 0, bytes, mPinnedPtr);
+    cl_int merr = q.enqueueReadBuffer(
+        accum, CL_TRUE, 0, bytes, mapped);
     if (merr != CL_SUCCESS) {
+        q.enqueueUnmapMemObject(*pinned, mapped);
+        q.finish();
         throw std::runtime_error("MNN: failed to read GPU accumulator back");
     }
 
@@ -1522,6 +1656,80 @@ void MnnEngine::gpu_accum_finish(float* logits_out) {
         add_range(0, std::min(total, per));
         for (auto& th : pool) th.join();
     }
+
+    q.enqueueUnmapMemObject(*pinned, mapped);
+    q.finish();
+}
+
+// The accumulator between two folds' engines. `keep` (keep_runtime) holds the
+// next fold's engine on the context this buffer belongs to.
+struct ClAccum final : public GpuAccum {
+    MNN::RuntimeInfo keep;
+    ::cl::Context ctx;
+    std::unique_ptr<::cl::Buffer> buf;
+    size_t floats = 0;
+
+    void add_to(float* logits_out) override {
+        cl_int err = CL_SUCCESS;
+        ::cl::CommandQueue q(ctx, ctx.getInfo<CL_CONTEXT_DEVICES>()[0], 0, &err);
+        if (err != CL_SUCCESS) {
+            throw std::runtime_error("MNN: failed to read GPU accumulator back");
+        }
+        cl_accum_add_to_host(ctx, q, *buf, floats, logits_out);
+    }
+};
+
+MNN::OpenCLRuntime* MnnEngine::cl_runtime() const {
+    auto* bk = static_cast<MNN::OpenCL::OpenCLBackend*>(
+        const_cast<MNN::Backend*>(mInterpreter->getBackend(mSession, mOutput)));
+    return bk ? bk->getOpenCLRuntime() : nullptr;
+}
+
+std::unique_ptr<GpuAccum> MnnEngine::gpu_accum_detach() {
+    const char* e = std::getenv("SIAMIZE_GPU_FOLDS");
+    if (!mAccumActive || (e && e[0] == '0')) return nullptr;
+
+    // the tiles are only queued so far: the next engine has its own queue
+    const cl_int err = mClRuntime->commandQueue().finish();
+    if (err != CL_SUCCESS) {
+        throw std::runtime_error("MNN: OpenCL error in a fold's tiles (CL " + std::to_string(err) + ")");
+    }
+
+    std::unique_ptr<ClAccum> a(new ClAccum);
+    a->keep = std::move(mKeepRuntime);
+    a->ctx = mClRuntime->context();
+    a->buf = std::move(mAccumBuf);
+    a->floats = static_cast<size_t>(mNumClasses) * static_cast<size_t>(mChannelStride);
+    gpu_accum_release();
+    return a;
+}
+
+bool MnnEngine::gpu_accum_adopt(std::unique_ptr<GpuAccum>& prev) {
+    auto* a = dynamic_cast<ClAccum*>(prev.get());
+    if (!a || (!gpu_accum_supported() && !gpu_post_supported())) return false;
+    auto* rt = cl_runtime();
+    if (!rt || rt->context()() != a->ctx()) return false;
+    mAccumBuf = std::move(a->buf);
+    mAdoptedFloats = a->floats;
+    mKeepRuntime = std::move(a->keep);
+    prev.reset();
+    return true;
+}
+
+void MnnEngine::gpu_accum_finish(float* logits_out) {
+    if (!mAccumActive) return;
+    const bool tprof = std::getenv("SIAMIZE_GPU_ACCUM_TIME") != nullptr;
+    auto _tf0 = std::chrono::steady_clock::now();
+    mClRuntime->commandQueue().finish();
+    if (tprof) {
+        fprintf(stderr, "[gpu-accum-time] finish() queue drain: %.1f ms\n",
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - _tf0).count());
+    }
+    auto _tf1 = std::chrono::steady_clock::now();
+
+    cl_accum_add_to_host(mClRuntime->context(), mClRuntime->commandQueue(), *mAccumBuf,
+                         static_cast<size_t>(mNumClasses) * static_cast<size_t>(mChannelStride), logits_out);
 
     if (tprof) {
         fprintf(stderr, "[gpu-accum-time] finish() read+add: %.1f ms\n",
@@ -1548,17 +1756,17 @@ bool MnnEngine::gpu_post_labels(const GpuPostLabels&) { return false; }
 
 }  // anonymous namespace
 
-void prefetch_model(const std::string& model_path) {
+void prefetch_model(const std::string& model_path, const std::string& device, bool mnn_buffer) {
     std::lock_guard<std::mutex> lk(g_prefetch_mtx);
 
     if (g_prefetch.count(model_path)) {
         return;
     }
 
-    g_prefetch[model_path] = std::async(std::launch::async, [model_path]() {
-        return std::shared_ptr<MNN::Interpreter>(MNN::Interpreter::createFromFile(model_path.c_str()),
-                                                 MNN::Interpreter::destroy);
-    }).share();
+    const bool graph_opt = use_graph_opt(resolve_forward_type(device, false), mnn_buffer);
+    g_prefetch[model_path] = {std::async(std::launch::async, [model_path, graph_opt]() {
+        return load_model(model_path, graph_opt);
+    }).share(), graph_opt};
 }
 
 std::unique_ptr<Engine>

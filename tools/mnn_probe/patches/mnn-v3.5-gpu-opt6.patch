@@ -1,0 +1,2744 @@
+diff --git a/include/MNN/Interpreter.hpp b/include/MNN/Interpreter.hpp
+index 7976609..5e2f6dc 100644
+--- a/include/MNN/Interpreter.hpp
++++ b/include/MNN/Interpreter.hpp
+@@ -118,6 +118,14 @@ public:
+      * @return created net if success, NULL otherwise.
+      */
+     static Interpreter* createFromBuffer(const void* buffer, size_t size);
++    /**
++     * @brief create net from a buffer without copying it.
++     * @param buffer    from MNNMemoryAllocAlign (core/MNNMemoryUtils.h); owned by the net from
++     *                  here on, also when this fails.
++     * @param size      size of the model in it.
++     * @return created net if success, NULL otherwise.
++     */
++    static Interpreter* createFromOwnedBuffer(void* buffer, size_t size);
+     ~Interpreter();
+ 
+     /**
+diff --git a/include/MNN/MNNDefine.h b/include/MNN/MNNDefine.h
+index 8fa2f39..e31913d 100644
+--- a/include/MNN/MNNDefine.h
++++ b/include/MNN/MNNDefine.h
+@@ -72,6 +72,11 @@ MNN_ERROR("Check failed: %s ==> %s\n", #success, #log); \
+ #endif
+ #define STR_IMP(x) #x
+ #define STR(x) STR_IMP(x)
++/* NeuroJSON/MNN: the graph forms a 3D U-Net can be rewritten to at load time:
++ * InstanceNorm with a residual input (CPU, OpenCL), ConvTranspose3D on NC4HW4,
++ * Convolution3D of two inputs concatenated along the channels (OpenCL buffer). */
++#define MNN_SIAM_GRAPH_OPS 1
++
+ #define MNN_VERSION_MAJOR 3
+ #define MNN_VERSION_MINOR 5
+ #define MNN_VERSION_PATCH 0
+diff --git a/source/backend/cpu/CPUInstanceNorm.cpp b/source/backend/cpu/CPUInstanceNorm.cpp
+index 3119be7..b3941d5 100644
+--- a/source/backend/cpu/CPUInstanceNorm.cpp
++++ b/source/backend/cpu/CPUInstanceNorm.cpp
+@@ -46,11 +46,12 @@ CPUInstanceNorm::CPUInstanceNorm(Backend* backend, const MNN::Op* op) : Executio
+ 
+ ErrorCode CPUInstanceNorm::onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
+     MNN_ASSERT(1 == outputs.size());
+-    if (1 == inputs.size()) {
++    if (1 == inputs.size() || 2 == inputs.size()) {
+         // ONNX InstanceNormalization (converter, MNN_INSTANCENORM_NATIVE=1):
+         // per (batch, channel) mean / variance over the spatial dims computed
+         // here, then y = (x - mean) / sqrt(var + eps) * gamma + beta, on the
+-        // NC4HW4 layout ([C/4][spatial][4] per batch).
++        // NC4HW4 layout ([C/4][spatial][4] per batch). A second input of the
++        // same shape is a residual, added before the fused (Leaky)ReLU.
+         auto input             = inputs[0];
+         auto output            = outputs[0];
+         MNN_ASSERT(MNN_DATA_FORMAT_NC4HW4 == TensorUtils::getDescribe(input)->dimensionFormat);
+@@ -63,7 +64,9 @@ ErrorCode CPUInstanceNorm::onExecute(const std::vector<Tensor*>& inputs, const s
+         for (int b = 0; b < batch; ++b) {
+             const float* src = input->host<float>() + static_cast<size_t>(b) * batchStride;
+             float* dst       = output->host<float>() + static_cast<size_t>(b) * batchStride;
++            const float* res = inputs.size() == 2 ? inputs[1]->host<float>() + static_cast<size_t>(b) * batchStride : nullptr;
+             MNN_CONCURRENCY_BEGIN(ic, channelsDiv4);
++            const float* r = res != nullptr ? res + static_cast<size_t>(ic) * area * 4 : nullptr;
+             const float* x = src + static_cast<size_t>(ic) * area * 4;
+             float* y       = dst + static_cast<size_t>(ic) * area * 4;
+             double sum[4] = {0, 0, 0, 0};
+@@ -91,7 +94,7 @@ ErrorCode CPUInstanceNorm::onExecute(const std::vector<Tensor*>& inputs, const s
+             }
+             for (size_t i = 0; i < area; ++i) {
+                 for (int k = 0; k < 4; ++k) {
+-                    const float v = x[i * 4 + k] * gamma[k] + beta[k];
++                    const float v = x[i * 4 + k] * gamma[k] + beta[k] + (r != nullptr ? r[i * 4 + k] : 0.0f);
+                     y[i * 4 + k] = (mRelu && v < 0.0f) ? v * mSlope : v;
+                 }
+             }
+diff --git a/source/backend/opencl/core/OpenCLOPRegister.cpp b/source/backend/opencl/core/OpenCLOPRegister.cpp
+index e4b54ea..d10ed6a 100644
+--- a/source/backend/opencl/core/OpenCLOPRegister.cpp
++++ b/source/backend/opencl/core/OpenCLOPRegister.cpp
+@@ -17,6 +17,7 @@ extern void ___OpenCLBinaryBufCreator__OpType_Eltwise__BUFFER__();
+ extern void ___OpenCLBinaryBufCreator__OpType_BinaryOp__BUFFER__();
+ extern void ___OpenCLConvolutionBufCreator__OpType_Convolution__BUFFER__();
+ extern void ___OpenCLConv3DBufCreator__OpType_Convolution3D__BUFFER__();
++extern void ___OpenCLPool3DBufCreator__OpType_Pooling3D__BUFFER__();
+ extern void ___OpenCLDeconv3DBufCreator__OpType_ConvTranspose3D__BUFFER__();
+ extern void ___OpenCLSelectBufCreator__OpType_Select__BUFFER__();
+ extern void ___OpenCLPoolBufCreator__OpType_Pooling__BUFFER__();
+@@ -90,6 +91,7 @@ ___OpenCLBinaryBufCreator__OpType_Eltwise__BUFFER__();
+ ___OpenCLBinaryBufCreator__OpType_BinaryOp__BUFFER__();
+ ___OpenCLConvolutionBufCreator__OpType_Convolution__BUFFER__();
+ ___OpenCLConv3DBufCreator__OpType_Convolution3D__BUFFER__();
++___OpenCLPool3DBufCreator__OpType_Pooling3D__BUFFER__();
+ ___OpenCLDeconv3DBufCreator__OpType_ConvTranspose3D__BUFFER__();
+ ___OpenCLSelectBufCreator__OpType_Select__BUFFER__();
+ ___OpenCLPoolBufCreator__OpType_Pooling__BUFFER__();
+diff --git a/source/backend/opencl/core/runtime/OpenCLRuntime.cpp b/source/backend/opencl/core/runtime/OpenCLRuntime.cpp
+index d636c5b..889d277 100644
+--- a/source/backend/opencl/core/runtime/OpenCLRuntime.cpp
++++ b/source/backend/opencl/core/runtime/OpenCLRuntime.cpp
+@@ -24,26 +24,31 @@ namespace MNN {
+ 
+ extern const std::map<std::string, const char*> OpenCLProgramMap;
+ static std::mutex gCLMutex;
+-static std::weak_ptr<::cl::Context> globalContext;
++// the live context of each device (several GPUs may be in use at once)
++static std::vector<std::pair<cl_device_id, std::weak_ptr<::cl::Context>>> globalContexts;
+ static std::mutex gCLContextMutex;
+ // The shared context is reused only by runtimes on the same device: a context
+ // holds one device here, so a queue for another GPU on it fails with
+ // CL_INVALID_DEVICE (-33) and the session silently falls back to the CPU.
+ static std::shared_ptr<::cl::Context> getGlobalContext(const cl::Device& device){
+     std::lock_guard<std::mutex> lck(gCLContextMutex);
+-    auto ctx = globalContext.lock();
+-    if (ctx != nullptr) {
+-        auto devices = ctx->getInfo<CL_CONTEXT_DEVICES>();
+-        if (devices.size() != 1 || devices[0]() != device()) {
+-            return nullptr;
++    for (auto& c : globalContexts) {
++        if (c.first == device()) {
++            return c.second.lock();
+         }
+     }
+-    return ctx;
++    return nullptr;
+ }
+ 
+-static void setGlobalContext(std::shared_ptr<cl::Context> Context){
++static void setGlobalContext(const cl::Device& device, std::shared_ptr<cl::Context> Context){
+     std::lock_guard<std::mutex> lck(gCLContextMutex);
+-    globalContext = Context;
++    for (auto& c : globalContexts) {
++        if (c.first == device()) {
++            c.second = Context;
++            return;
++        }
++    }
++    globalContexts.emplace_back(device(), Context);
+ }
+ 
+ bool OpenCLRuntime::getDeviceSupportsExtension(const cl::Device &device, const char *extensionName) {
+@@ -243,7 +248,7 @@ OpenCLRuntime::OpenCLRuntime(int platformSize, int platformId, int deviceId, voi
+                     }else{
+                         mContext = std::shared_ptr<cl::Context>(new cl::Context(std::vector<cl::Device>({*mFirstGPUDevicePtr}), nullptr, nullptr, nullptr, &res));
+                     }
+-                    setGlobalContext(mContext);
++                    setGlobalContext(*mFirstGPUDevicePtr, mContext);
+                 }
+             }
+             MNN_CHECK_CL_SUCCESS(res, "context");
+diff --git a/source/backend/opencl/execution/buffer/Conv3DBufExecution.cpp b/source/backend/opencl/execution/buffer/Conv3DBufExecution.cpp
+index 64dfd00..2293b95 100644
+--- a/source/backend/opencl/execution/buffer/Conv3DBufExecution.cpp
++++ b/source/backend/opencl/execution/buffer/Conv3DBufExecution.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include "backend/opencl/execution/buffer/Conv3DBufExecution.hpp"
+ #include "backend/opencl/execution/buffer/HalfRne.hpp"
++#include "backend/opencl/execution/buffer/Conv3DTcCommon.hpp"
+ #include "core/Macro.h"
+ #include "core/Conv3DWeight.hpp"
+ #include "core/TensorUtils.hpp"
+@@ -57,34 +58,6 @@ static inline uint16_t float_to_half(float f) {
+     return static_cast<uint16_t>(sgn | (e << 10) | (m >> 13));
+ }
+ 
+-/* f(oc) for oc in [0, n), split over threads in contiguous chunks of 64
+- * output channels (whole cache lines of both packed layouts per thread).
+- * The packing loops below run once per layer at session creation and are
+- * otherwise single-threaded over ~140M weights for SIAM. */
+-template <typename F>
+-static void conv3d_parallel_for(int n, const F& f) {
+-    const int hw = static_cast<int>(std::thread::hardware_concurrency());
+-    const int chunk = std::max(64, ((n + std::max(1, std::min(hw, 16)) - 1) / std::max(1, std::min(hw, 16)) + 63) / 64 * 64);
+-    const int nt = (n + chunk - 1) / chunk;
+-    if (nt <= 1) {
+-        for (int i = 0; i < n; ++i) {
+-            f(i);
+-        }
+-        return;
+-    }
+-    std::vector<std::thread> pool;
+-    for (int t = 0; t < nt; ++t) {
+-        pool.emplace_back([&f, t, chunk, n]() {
+-            for (int i = t * chunk; i < std::min(n, (t + 1) * chunk); ++i) {
+-                f(i);
+-            }
+-        });
+-    }
+-    for (auto& th : pool) {
+-        th.join();
+-    }
+-}
+-
+ Conv3DBufExecution::Conv3DBufExecution(const std::vector<Tensor*>& inputs,
+                                        const std::vector<Tensor*>& outputs,
+                                        const MNN::Op* op,
+@@ -112,7 +85,10 @@ Conv3DBufExecution::Conv3DBufExecution(const std::vector<Tensor*>& inputs,
+     mOutputChannels = common->outputCount();
+     mInputChannels  = common->inputCount();
+ 
+-    if (mInputChannels == 0 && !inputs.empty()) {
++    if (inputs.size() == 2) {
++        mSplit = inputs[0]->length(1);
++        mInputChannels = mSplit + inputs[1]->length(1);
++    } else if (mInputChannels == 0 && !inputs.empty()) {
+         mInputChannels = inputs[0]->length(1);
+     }
+ 
+@@ -128,22 +104,161 @@ Conv3DBufExecution::Conv3DBufExecution(const std::vector<Tensor*>& inputs,
+     const int Kh        = mKernelH;
+     const int Kw        = mKernelW;
+ 
+-    std::vector<float> w_storage;   /* fp16-stored weights, expanded */
+-    const float* w_host = conv3dWeight(conv3d, w_storage);
+-    if (w_host == nullptr) {
++    /* fp16-stored weights are read as they are by the tensor-core packing and
++     * expanded to fp32 only if some other kernel needs them */
++    size_t n_half = 0;
++    const uint8_t* w_half = conv3dWeightHalf(conv3d, &n_half);
++    std::vector<float> w_storage;
++    const float* w_host = (w_half != nullptr) ? nullptr : conv3dWeight(conv3d, w_storage);
++    if (w_host == nullptr && w_half == nullptr) {
+         mValid = false;
+         return;
+     }
+     const float* b_host = conv3d->bias() ? conv3d->bias()->data() : nullptr;
++    const int Kvol = Kd * Kh * Kw;
++    const auto half_at = [&](size_t src) {
++        if (w_half != nullptr) {   /* stored fp16: the same bits rounding would give */
++            uint16_t h;
++            ::memcpy(&h, w_half + 2 * src, 2);
++            return h;
++        }
++        return float_to_half_rne(w_host[src]);
++    };
++
++    /* Tensor-core path: NVIDIA sm_70+ (the runtime reports the compute
++     * capability only for NVIDIA devices), fp32 buffers, Cin % 32 == 0 or
++     * Cin >= 8 (zero-padded), Cout % 32 == 0. MNN_CONV3D_TC=0 disables it. A
++     * kernel that fails to build leaves mTcBN = 0 and the fp32 kernels in use. */
++    const int nvsm = runtime->getNvComputeCapability();
++    const bool tc_ok = conv3dTcEnabled() && nvsm >= 70 && Cout % 32 == 0 &&
++                       mOpenCLBackend->getPrecision() != BackendConfig::Precision_Low;
++    const int BN = (Cout % 64 == 0) ? 64 : 32, BK = 32;
++    const std::set<std::string> tcBase = {"-DMNN_NV_SM=" + std::to_string(nvsm), "-DBN=" + std::to_string(BN)};
++    const auto upload16 = [&](const uint16_t* w16, size_t n16, std::shared_ptr<cl::Buffer>& buf) {
++        buf.reset(new cl::Buffer(runtime->context(), CL_MEM_READ_WRITE, n16 * 2));
++        cl_int err = runtime->commandQueue().enqueueWriteBuffer(*buf, CL_TRUE, 0, n16 * 2, w16);
++        if (err != CL_SUCCESS) {
++            buf.reset();
++        }
++        return err == CL_SUCCESS;
++    };
++    if (tc_ok && (Cin % BK == 0 || Cin >= 8)) {
++        std::set<std::string> tcOptions = tcBase;
++        if (Cin % BK != 0) {
++            tcOptions.insert("-DTC_PAD_CIN");
++        }
++        if (mSplit > 0 && mSplit % BK == 0) {
++            mTcSplit = true;
++            tcOptions.insert("-DTC_IN2=" + std::to_string(mSplit / 4));
++        }
++        mKernelTC = runtime->buildKernel("conv_3d_tc_buf", "conv_3d_buf_tc", tcOptions,
++                                         mOpenCLBackend->getPrecision());
++        /* the same kernel reading a planar NCHW input in place (the network's
++         * first convolution, see use_nchw_kernel in onEncode) */
++        std::set<std::string> nchwOptions = tcBase;
++        nchwOptions.insert("-DTC_NCHW_IN");
++        mKernelTCNchw = runtime->buildKernel("conv_3d_tc_buf", "conv_3d_buf_tc", nchwOptions,
++                                             mOpenCLBackend->getPrecision());
++        if (mKernelTC != nullptr && mKernelTCNchw != nullptr) {
++            /* Cin not a multiple of BK (e.g. a cascade stage's 9 input
++             * channels): zero-padded weights; the kernel reads the missing
++             * input channel blocks as 0. Not for Cin < 8, where the padding
++             * would cost more than the fp32 kernel. */
++            const size_t n16 = static_cast<size_t>(Cout) * UP_DIV(Cin, BK) * BK * Kvol;
++            /* kept from layer to layer: fresh pages for each would cost more than the packing */
++            static thread_local std::unique_ptr<uint16_t[]> w16;
++            static thread_local size_t w16Size = 0;
++            if (w16Size < n16) {
++                w16.reset(new uint16_t[n16]);
++                w16Size = n16;
++            }
++            if (w_half != nullptr) {
++                conv3d_pack16(w16.get(), Cout, Cin, Kvol, BN, BK, [w_half](size_t i) {
++                    uint16_t h;
++                    ::memcpy(&h, w_half + 2 * i, 2);
++                    return h;
++                });
++            } else {
++                conv3d_pack16(w16.get(), Cout, Cin, Kvol, BN, BK, half_at);
++            }
++            if (upload16(w16.get(), n16, mKernelBuffer16)) {
++                mTcBN = BN;
++            }
++            mHaloOk = mTcBN > 0 && Cin % BK == 0 && Kd == 3 && Kh == 3 && Kw == 3 && (mSplit == 0 || mTcSplit) &&
++                      conv3dHaloEnabled(nvsm);
++        }
++    }
++    if (tc_ok && Cin < BK) {
++        /* few input channels read from an NCHW tensor: K = (kernel position,
++         * channel) packed densely (TC_FLAT_CIN) */
++        std::set<std::string> flatOptions = tcBase;
++        flatOptions.insert("-DTC_FLAT_CIN=" + std::to_string(Cin));
++        flatOptions.insert("-DTC_KH=" + std::to_string(Kh));
++        flatOptions.insert("-DTC_KW=" + std::to_string(Kw));
++        mKernelTCFlat = runtime->buildKernel("conv_3d_tc_buf", "conv_3d_buf_tc", flatOptions,
++                                             mOpenCLBackend->getPrecision());
++        if (mKernelTCFlat != nullptr) {
++            const int steps = UP_DIV(Cin * Kvol, BK);
++            std::vector<uint16_t> w16(static_cast<size_t>(Cout) * steps * BK, 0);
++            for (int oc = 0; oc < Cout; ++oc) {
++                for (int e = 0; e < Cin * Kvol; ++e) {
++                    w16[(static_cast<size_t>(oc / BN) * steps * BK + e) * BN + oc % BN] =
++                        half_at((static_cast<size_t>(oc) * Cin + e % Cin) * Kvol + e / Cin);
++                }
++            }
++            if (!upload16(w16.data(), w16.size(), mKernelBufferFlat)) {
++                mKernelTCFlat = nullptr;
++            }
++        }
++    }
++
++    const size_t fbytes = (mOpenCLBackend->getPrecision() == BackendConfig::Precision_Low) ? sizeof(uint16_t) : sizeof(float);
++
++    /* ----- Bias buffer (same device-only-no-ALLOC_HOST_PTR pattern). */
++    const size_t bias_count = static_cast<size_t>(Cout_blk) * 4;
++    std::vector<uint8_t> host_bias(bias_count * fbytes, 0);
++
++    if (mOpenCLBackend->getPrecision() == BackendConfig::Precision_Low) {
++        auto* dst = reinterpret_cast<uint16_t*>(host_bias.data());
++        for (int c = 0; c < Cout; ++c) {
++            dst[c] = float_to_half(b_host ? b_host[c] : 0.0f);
++        }
++    } else {
++        auto* dst = reinterpret_cast<float*>(host_bias.data());
++        for (int c = 0; c < Cout; ++c) {
++            dst[c] = b_host ? b_host[c] : 0.0f;
++        }
++    }
++
++    mBiasBuffer.reset(new cl::Buffer(
++        runtime->context(), CL_MEM_READ_WRITE,
++        bias_count * fbytes));
++    {
++        cl_int err = runtime->commandQueue().enqueueWriteBuffer(
++            *mBiasBuffer, CL_TRUE, 0, bias_count * fbytes, host_bias.data());
++        MNN_CHECK_CL_SUCCESS(err, "write Conv3D bias buffer");
++    }
++
++    if (mTcBN > 0) {
++        /* every layout this op can be given has a tensor-core kernel: the
++         * fp32 copy of the weights (twice the model's size for a 3D U-Net,
++         * in host time and VRAM) and its kernels are not needed */
++        unit.kernel = mKernelTC;
++        return;
++    }
++    if (w_host == nullptr) {
++        w_host = conv3dWeight(conv3d, w_storage);
++        if (w_host == nullptr) {
++            mValid = false;
++            return;
++        }
++    }
+ 
+     /* ----- Pack weights from [Cout, Cin, Kd, Kh, Kw] -> ---------------
+      *       [Cout_blk, Kd, Kh, Kw, Cin_blk, 4_cin, 4_cout]
+      * Padding rows where the original Cin/Cout aren't multiples of 4
+      * are zero-initialised so the kernel can ignore boundaries. */
+     const size_t packed_count = static_cast<size_t>(Cout_blk) * 4 * Kd * Kh * Kw * Cin_blk * 4;
+-    const size_t fbytes       = (mOpenCLBackend->getPrecision() == BackendConfig::Precision_Low)
+-                                ? sizeof(uint16_t)
+-                                : sizeof(float);
+ 
+     /* Allocate device-side weight buffer (no CL_MEM_ALLOC_HOST_PTR;
+      * NVIDIA's OpenCL appears to mishandle host-mapped CL_MEM_READ_ONLY
+@@ -156,8 +271,6 @@ Conv3DBufExecution::Conv3DBufExecution(const std::vector<Tensor*>& inputs,
+     std::vector<uint8_t> host_packed(packed_count * fbytes, 0);
+ 
+     {
+-        const int Kvol = Kd * Kh * Kw;
+-
+         conv3d_parallel_for(Cout, [&](int oc) {
+             for (int ic = 0; ic < Cin; ++ic) {
+                 for (int kdi = 0; kdi < Kd; ++kdi) {
+@@ -201,31 +314,6 @@ Conv3DBufExecution::Conv3DBufExecution(const std::vector<Tensor*>& inputs,
+         MNN_CHECK_CL_SUCCESS(err, "write Conv3D weight buffer");
+     }
+ 
+-    /* ----- Bias buffer (same device-only-no-ALLOC_HOST_PTR pattern). */
+-    const size_t bias_count = static_cast<size_t>(Cout_blk) * 4;
+-    std::vector<uint8_t> host_bias(bias_count * fbytes, 0);
+-
+-    if (mOpenCLBackend->getPrecision() == BackendConfig::Precision_Low) {
+-        auto* dst = reinterpret_cast<uint16_t*>(host_bias.data());
+-        for (int c = 0; c < Cout; ++c) {
+-            dst[c] = float_to_half(b_host ? b_host[c] : 0.0f);
+-        }
+-    } else {
+-        auto* dst = reinterpret_cast<float*>(host_bias.data());
+-        for (int c = 0; c < Cout; ++c) {
+-            dst[c] = b_host ? b_host[c] : 0.0f;
+-        }
+-    }
+-
+-    mBiasBuffer.reset(new cl::Buffer(
+-        runtime->context(), CL_MEM_READ_WRITE,
+-        bias_count * fbytes));
+-    {
+-        cl_int err = runtime->commandQueue().enqueueWriteBuffer(
+-            *mBiasBuffer, CL_TRUE, 0, bias_count * fbytes, host_bias.data());
+-        MNN_CHECK_CL_SUCCESS(err, "write Conv3D bias buffer");
+-    }
+-
+     /* Build BOTH kernel variants at ctor; per-encode we pick which to
+      * launch based on whether the input layout is NC4HW4 (default) or
+      * NCHW (when reading directly from a MEMORY_VIRTUAL Region's
+@@ -258,81 +346,85 @@ Conv3DBufExecution::Conv3DBufExecution(const std::vector<Tensor*>& inputs,
+         mOpt[i].maxWGS = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(mOpt[i].kernel));
+     }
+ 
+-    /* unit.kernel will be assigned per-encode. */
+-    /* Tensor-core path: NVIDIA sm_70+ (the runtime reports the compute
+-     * capability only for NVIDIA devices), fp32 buffers, Cin % 32 == 0 or
+-     * Cin >= 8 (zero-padded), Cout % 32 == 0. MNN_CONV3D_TC=0 disables it. A kernel that fails to
+-     * build leaves mTcBN = 0 and the fp32 kernels in use. */
+-    static int s_tc = -1;
+-    if (s_tc < 0) {
+-        const char* e = std::getenv("MNN_CONV3D_TC");
+-        s_tc = (e && e[0] == '0') ? 0 : 1;
++    unit.kernel = mKernelNC4;  /* default; onEncode may swap */
++    mMaxWorkGroupSize = mMaxWGS_NC4;
++}
++
++bool Conv3DBufExecution::haloKernel(int D, int H, int W) {
++    mKernelTCHalo = nullptr;
++    const bool stride1 = mStrideD == 1 && mStrideH == 1 && mStrideW == 1;
++    const bool stride2 = mStrideD == 2 && mStrideH == 2 && mStrideW == 2;
++    if (!mHaloOk || (!stride1 && !stride2)) {
++        return false;
+     }
+-    const int nvsm = runtime->getNvComputeCapability();
+-    if (s_tc && nvsm >= 70 && mOpenCLBackend->getPrecision() != BackendConfig::Precision_Low &&
+-        (Cin % 32 == 0 || Cin >= 8) && Cout % 32 == 0) {
+-        const int BN = (Cout % 64 == 0) ? 64 : 32, BK = 32;
+-        std::set<std::string> tcOptions = {"-DMNN_NV_SM=" + std::to_string(nvsm), "-DBN=" + std::to_string(BN)};
+-        if (Cin % BK != 0) {
+-            tcOptions.insert("-DTC_PAD_CIN");
+-        }
+-        mKernelTC = runtime->buildKernel("conv_3d_tc_buf", "conv_3d_buf_tc", tcOptions,
+-                                         mOpenCLBackend->getPrecision());
+-        /* the same kernel reading a planar NCHW input in place (the network's
+-         * first convolution, see use_nchw_kernel in onEncode) */
+-        std::set<std::string> nchwOptions = tcOptions;
+-        nchwOptions.erase("-DTC_PAD_CIN");
+-        nchwOptions.insert("-DTC_NCHW_IN");
+-        mKernelTCNchw = runtime->buildKernel("conv_3d_tc_buf", "conv_3d_buf_tc", nchwOptions,
+-                                             mOpenCLBackend->getPrecision());
+-        if (mKernelTC != nullptr) {
+-            /* Cin not a multiple of BK (e.g. a cascade stage's 9 input
+-             * channels): zero-padded weights; the kernel reads the missing
+-             * input channel blocks as 0. Not for Cin < 8, where the padding
+-             * would cost more than the fp32 kernel. */
+-            const int Kvol = Kd * Kh * Kw, csteps = UP_DIV(Cin, BK);
+-            size_t n_half = 0;
+-            const uint8_t* w_half = conv3dWeightHalf(conv3d, &n_half);
+-            std::vector<uint16_t> w16(static_cast<size_t>(Cout) * csteps * BK * Kvol, 0);
+-            conv3d_parallel_for(Cout, [&](int oc) {
+-                for (int ic = 0; ic < Cin; ++ic) {
+-                    for (int k = 0; k < Kvol; ++k) {
+-                        const size_t step = static_cast<size_t>(oc / BN) * csteps * Kvol +
+-                                            static_cast<size_t>(ic / BK) * Kvol + k;
+-                        const size_t src = (static_cast<size_t>(oc) * Cin + ic) * Kvol + k;
+-                        uint16_t h;
+-                        if (w_half != nullptr) {   /* stored fp16: the same bits rounding would give */
+-                            ::memcpy(&h, w_half + 2 * src, 2);
+-                        } else {
+-                            h = float_to_half_rne(w_host[src]);
+-                        }
+-                        w16[(step * BK + ic % BK) * BN + oc % BN] = h;
+-                    }
+-                }
+-            });
+-            mKernelBuffer16.reset(new cl::Buffer(runtime->context(), CL_MEM_READ_WRITE, w16.size() * 2));
+-            cl_int err = runtime->commandQueue().enqueueWriteBuffer(*mKernelBuffer16, CL_TRUE, 0, w16.size() * 2,
+-                                                                    w16.data());
+-            if (err == CL_SUCCESS) {
+-                mTcBN = BN;
+-            } else {
+-                mKernelBuffer16.reset();
++    auto runtime = mOpenCLBackend->getOpenCLRuntime();
++    std::set<std::string> options = {"-DMNN_NV_SM=" + std::to_string(runtime->getNvComputeCapability()),
++                                     "-DBN=" + std::to_string(mTcBN)};
++    const auto def = [&options](const char* name, int v) {
++        options.insert(std::string("-D") + name + "=" + std::to_string(v));
++    };
++    if (mTcSplit) {
++        def("TC_IN2", mSplit / 4);
++    }
++    const char* name = "conv_3d_buf_tc_halo";
++    uint32_t groups = 0, nsplit = 1, nt = 0;
++    /* sizes from a sweep of the SIAM shapes on a TITAN V */
++    if (W >= 16) {
++        int ty, tz, nwm;
++        if (stride2) {
++            if (W < 32 || mTcBN != 64) {
++                return false;
+             }
++            ty = 1, tz = 1, nwm = 1;
++            def("SX", 2);
++            def("SY", 2);
++            def("SZ", 2);
++        } else if (mTcBN == 32) {
++            ty = 4, tz = 2, nwm = 4;
++        } else {
++            ty = 2, tz = 2, nwm = 1;
+         }
++        def("TY", ty);
++        def("TZ", tz);
++        def("NWM", nwm);
++        nt = 32 * nwm * 2;
++        groups = UP_DIV(W, 16) * UP_DIV(H, ty) * UP_DIV(D, tz);
++    } else {
++        /* a few hundred voxels: slabs of two padded slices */
++        const int tz = 2, nsp = 4, fm = 2, hx = W + 2, hy = H + 2;
++        const int span = ((tz - 1) * hy + H - 1) * hx + W, nwm = UP_DIV(span, 16 * fm);
++        const int rows = 16 * fm * nwm + 2 * (hx * hy + hx + 1);
++        if (!stride1 || mTcBN != 64 || D * H * W > 768 || rows * 80 > 48 * 1024) {
++            return false;
++        }
++        options.insert("-DTC_SLAB");
++        def("SH", H);
++        def("SW", W);
++        def("TZ", tz);
++        def("NSP", nsp);
++        def("FM", fm);
++        def("QK", 3);
++        name = "conv_3d_buf_tc_slab";
++        nt = 32 * nwm;
++        nsplit = nsp;
++        groups = UP_DIV(D, tz);
+     }
+-
+-    unit.kernel = mKernelNC4;  /* default; onEncode may swap */
+-    mMaxWorkGroupSize = mMaxWGS_NC4;
++    mKernelTCHalo = runtime->buildKernel("conv_3d_tc_halo_buf", name, options, mOpenCLBackend->getPrecision());
++    if (mKernelTCHalo == nullptr) {
++        return false;
++    }
++    mGWS = {groups * nt, static_cast<uint32_t>(mOutputChannels / mTcBN) * nsplit, 1};
++    mLWS = {nt, 1, 1};
++    return true;
+ }
+ 
+ ErrorCode Conv3DBufExecution::onEncode(const std::vector<Tensor*>& inputs,
+                                        const std::vector<Tensor*>& outputs) {
+-    auto& unit  = mUnits[0];
+     Tensor* in  = inputs[0];
+     Tensor* out = outputs[0];
+     auto runtime = mOpenCLBackend->getOpenCLRuntime();
+ 
+-    const int Cin     = in->length(1);
++    const int Cin     = mSplit > 0 ? mInputChannels : in->length(1);
+     const int Din     = in->length(2);
+     const int Hin     = in->length(3);
+     const int Win     = in->length(4);
+@@ -343,6 +435,42 @@ ErrorCode Conv3DBufExecution::onEncode(const std::vector<Tensor*>& inputs,
+     const int Cinblk  = up_div(Cin, 4);
+     const int Coutblk = up_div(Cout, 4);
+ 
++    if (mSplit > 0) {
++        for (auto t : inputs) {
++            if (TensorUtils::getDescribe(t)->dimensionFormat != MNN_DATA_FORMAT_NC4HW4 || mSplit % 4 != 0) {
++                return NOT_SUPPORT;
++            }
++        }
++    }
++    mConcat = nullptr;
++    if (mSplit > 0 && !(mTcBN > 0 && mTcSplit)) {
++        /* no kernel for two buffers: put them together first */
++        mConcat.reset(Tensor::createDevice<float>({1, Cin, Din, Hin, Win}, Tensor::CAFFE_C4));
++        if (!mOpenCLBackend->onAcquireBuffer(mConcat.get(), Backend::DYNAMIC)) {
++            return OUT_OF_MEMORY;
++        }
++        mOpenCLBackend->onReleaseBuffer(mConcat.get(), Backend::DYNAMIC);
++        mUnits.resize(2);
++        auto& cat = mUnits[0];
++        cat.kernel = runtime->buildKernel("conv_3d_buf", "conv_3d_concat", {}, mOpenCLBackend->getPrecision());
++        OPENCL_CHECK_KERNEL(cat.kernel);
++        const int area = Din * Hin * Win, n0 = mSplit / 4 * area, n1 = (Cinblk - mSplit / 4) * area;
++        uint32_t idx = 0;
++        cl_int ret = CL_SUCCESS;
++        ret |= cat.kernel->get().setArg(idx++, openCLBuffer(inputs[0]));
++        ret |= cat.kernel->get().setArg(idx++, openCLBuffer(inputs[1]));
++        ret |= cat.kernel->get().setArg(idx++, openCLBuffer(mConcat.get()));
++        ret |= cat.kernel->get().setArg(idx++, n0);
++        ret |= cat.kernel->get().setArg(idx++, n1);
++        MNN_CHECK_CL_SUCCESS(ret, "setArg conv_3d_concat");
++        std::vector<uint32_t> gws = {static_cast<uint32_t>(ROUND_UP(n0 + n1, 64)), 1}, lws = {64, 1};
++        mOpenCLBackend->recordKernel2d(cat.kernel, gws, lws);
++        cat.globalWorkSize = {gws[0], gws[1]};
++        cat.localWorkSize  = {lws[0], lws[1]};
++        in = mConcat.get();
++    }
++    auto& unit = mUnits.back();
++
+     /* Default GWS for the single-output kernel. The tiled kernel below
+      * halves dim0/dim1 if selected. */
+     mGWS[0] = static_cast<uint32_t>(Wout);
+@@ -399,14 +527,16 @@ ErrorCode Conv3DBufExecution::onEncode(const std::vector<Tensor*>& inputs,
+         const char* e = std::getenv("MNN_CONV3D_LEGACY");
+         s_legacy = (e && e[0] == '1') ? 1 : 0;
+     }
+-    if (mTcBN > 0 && (!use_nchw_kernel || mKernelTCNchw != nullptr)) {
+-        const int BM = 128, NT = 256;
++    const bool flat = use_nchw_kernel && mKernelTCFlat != nullptr;
++    if (mTcBN > 0 || flat) {
++        const int BM = 128, NT = 256, BN = (Cout % 64 == 0) ? 64 : 32;
+         const long vox = static_cast<long>(Dout) * Hout * Wout;
+-        unit.kernel = use_nchw_kernel ? mKernelTCNchw : mKernelTC;
++        const bool halo = !use_nchw_kernel && mTcBN > 0 && haloKernel(Dout, Hout, Wout);
++        unit.kernel = flat ? mKernelTCFlat : (use_nchw_kernel ? mKernelTCNchw : (halo ? mKernelTCHalo : mKernelTC));
+         uint32_t idx = 0;
+         cl_int ret = CL_SUCCESS;
+         ret |= unit.kernel->get().setArg(idx++, openCLBuffer(use_nchw_kernel ? read_from : in));
+-        ret |= unit.kernel->get().setArg(idx++, *mKernelBuffer16);
++        ret |= unit.kernel->get().setArg(idx++, flat ? *mKernelBufferFlat : *mKernelBuffer16);
+         ret |= unit.kernel->get().setArg(idx++, *mBiasBuffer);
+         ret |= unit.kernel->get().setArg(idx++, openCLBuffer(out));
+         const int iargs[] = {use_nchw_kernel ? Cin : Cinblk, Din, Hin, Win, Dout, Hout, Wout, mKernelD, mKernelH, mKernelW,
+@@ -414,9 +544,14 @@ ErrorCode Conv3DBufExecution::onEncode(const std::vector<Tensor*>& inputs,
+         for (int v : iargs) {
+             ret |= unit.kernel->get().setArg(idx++, v);
+         }
++        if (mTcSplit) {
++            ret |= unit.kernel->get().setArg(idx++, openCLBuffer(inputs[1]));
++        }
+         MNN_CHECK_CL_SUCCESS(ret, "setArg Conv3DBufExecution tc");
+-        mGWS = {static_cast<uint32_t>(UP_DIV(vox, BM) * NT), static_cast<uint32_t>(Cout / mTcBN), 1};
+-        mLWS = {static_cast<uint32_t>(NT), 1, 1};
++        if (!halo) {
++            mGWS = {static_cast<uint32_t>(UP_DIV(vox, BM) * NT), static_cast<uint32_t>(Cout / BN), 1};
++            mLWS = {static_cast<uint32_t>(NT), 1, 1};
++        }
+         mOpenCLBackend->recordKernel3d(unit.kernel, mGWS, mLWS);
+         unit.globalWorkSize = {mGWS[0], mGWS[1], mGWS[2]};
+         unit.localWorkSize  = {mLWS[0], mLWS[1], mLWS[2]};
+diff --git a/source/backend/opencl/execution/buffer/Conv3DBufExecution.hpp b/source/backend/opencl/execution/buffer/Conv3DBufExecution.hpp
+index 4724612..aec9080 100644
+--- a/source/backend/opencl/execution/buffer/Conv3DBufExecution.hpp
++++ b/source/backend/opencl/execution/buffer/Conv3DBufExecution.hpp
+@@ -80,6 +80,21 @@ private:
+     std::shared_ptr<KernelWrap> mKernelTCNchw = nullptr;   // NCHW (network-input) variant
+     std::shared_ptr<cl::Buffer> mKernelBuffer16;
+     int mTcBN = 0;
++    // Two inputs (a Concat along the channels, read in place): the channels of the
++    // first one. The tensor-core kernels take both buffers when it is a multiple of
++    // 32; otherwise conv_3d_concat fills mConcat first.
++    int mSplit = 0;
++    bool mTcSplit = false;
++    std::shared_ptr<Tensor> mConcat;
++    // few-channel NCHW input (the network's first convolution), densely packed K
++    std::shared_ptr<KernelWrap> mKernelTCFlat = nullptr;
++    std::shared_ptr<cl::Buffer> mKernelBufferFlat;
++    // 3x3x3 by output bricks or padded slabs with a shared halo
++    // (conv_3d_tc_halo_buf.cl), same weights as mKernelTC. Picks the variant for
++    // the output's size; false where the general kernel is as fast.
++    bool haloKernel(int D, int H, int W);
++    std::shared_ptr<KernelWrap> mKernelTCHalo = nullptr;
++    bool mHaloOk = false;
+     std::shared_ptr<KernelWrap> mKernelNC4    = nullptr;
+     std::shared_ptr<KernelWrap> mKernelNC4T22 = nullptr;
+     std::shared_ptr<KernelWrap> mKernelNCHW   = nullptr;
+diff --git a/source/backend/opencl/execution/buffer/Conv3DTcCommon.hpp b/source/backend/opencl/execution/buffer/Conv3DTcCommon.hpp
+new file mode 100644
+index 0000000..2bbf752
+--- /dev/null
++++ b/source/backend/opencl/execution/buffer/Conv3DTcCommon.hpp
+@@ -0,0 +1,119 @@
++//
++//  Conv3DTcCommon.hpp
++//  MNN
++//
++//  Host-side helpers shared by the tensor-core paths of Conv3D and
++//  ConvTranspose3D (conv_3d_tc_buf.cl).
++//
++
++#ifndef Conv3DTcCommon_hpp
++#define Conv3DTcCommon_hpp
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <thread>
++#include <vector>
++
++#include "backend/opencl/execution/buffer/HalfRne.hpp"
++
++namespace MNN {
++namespace OpenCL {
++
++/* f(oc) for oc in [0, n), split over threads in contiguous chunks of 64
++ * output channels (whole cache lines of both packed layouts per thread).
++ * The packing loops below run once per layer at session creation and are
++ * otherwise single-threaded over ~140M weights for SIAM. */
++template <typename F>
++static void conv3d_parallel_for(int n, const F& f) {
++    const int hw = static_cast<int>(std::thread::hardware_concurrency());
++    const int chunk = std::max(64, ((n + std::max(1, std::min(hw, 16)) - 1) / std::max(1, std::min(hw, 16)) + 63) / 64 * 64);
++    const int nt = (n + chunk - 1) / chunk;
++    if (nt <= 1) {
++        for (int i = 0; i < n; ++i) {
++            f(i);
++        }
++        return;
++    }
++    std::vector<std::thread> pool;
++    for (int t = 0; t < nt; ++t) {
++        pool.emplace_back([&f, t, chunk, n]() {
++            for (int i = t * chunk; i < std::min(n, (t + 1) * chunk); ++i) {
++                f(i);
++            }
++        });
++    }
++    for (auto& th : pool) {
++        th.join();
++    }
++}
++
++/* Pack [Cout][Cin][Kvol] weights for the tensor-core kernels:
++ * [Cout/BN][steps][Kvol][BK][BN], steps = ceil(Cin/BK), missing input channels 0.
++ * `at(i)` is the fp16 value of source element i. The destination is written in
++ * order, one (BN output, BK input channels) block per task, which stays in L2. */
++template <typename F>
++static void conv3d_pack16(uint16_t* dst, int Cout, int Cin, int Kvol, int BN, int BK, const F& at) {
++    const int steps = (Cin + BK - 1) / BK, blocks = Cout / BN * steps;
++    const size_t blockSize = static_cast<size_t>(Kvol) * BK * BN;
++    std::atomic<int> next{0};
++    const auto work = [&]() {
++        for (int b; (b = next++) < blocks;) {
++            const int oc0 = b / steps * BN, ic0 = b % steps * BK;
++            uint16_t* d = dst + b * blockSize;
++            for (int k = 0; k < Kvol; ++k) {
++                for (int i = 0; i < BK; ++i, d += BN) {
++                    if (ic0 + i >= Cin) {
++                        ::memset(d, 0, BN * sizeof(uint16_t));
++                        continue;
++                    }
++                    const size_t stride = static_cast<size_t>(Cin) * Kvol;
++                    const size_t src = oc0 * stride + static_cast<size_t>(ic0 + i) * Kvol + k;
++                    for (int o = 0; o < BN; ++o) {
++                        d[o] = at(src + o * stride);
++                    }
++                }
++            }
++        }
++    };
++    /* a thread per 256 KB: starting one costs about as much as packing 50 KB */
++    const int hw = std::max(1, std::min(static_cast<int>(std::thread::hardware_concurrency()), 16));
++    const int nt = std::min(std::min(hw, blocks), 1 + static_cast<int>(blocks * blockSize * 2 >> 18));
++    std::vector<std::thread> pool;
++    for (int t = 1; t < nt; ++t) {
++        pool.emplace_back(work);
++    }
++    work();
++    for (auto& th : pool) {
++        th.join();
++    }
++}
++
++/* MNN_CONV3D_TC=0 disables every tensor-core kernel */
++static inline bool conv3dTcEnabled() {
++    static const bool on = [] {
++        const char* e = std::getenv("MNN_CONV3D_TC");
++        return !(e && e[0] == '0');
++    }();
++    return on;
++}
++
++/* The halo-brick kernel (conv_3d_tc_halo_buf.cl): on by default where it was
++ * measured faster (sm_70, sm_86, sm_89, sm_120); on sm_75 it gains nothing.
++ * MNN_CONV3D_HALO=1 / 0 forces it on / off. It is written with wmma, which
++ * later GPUs also accept. */
++static inline bool conv3dHaloEnabled(int sm) {
++    static const int force = [] {
++        const char* e = std::getenv("MNN_CONV3D_HALO");
++        return (e == nullptr || e[0] == 0) ? -1 : (e[0] != '0' ? 1 : 0);
++    }();
++    return force >= 0 ? force == 1 : ((sm >= 70 && sm < 75) || sm >= 80);
++}
++
++} // namespace OpenCL
++} // namespace MNN
++#endif
+diff --git a/source/backend/opencl/execution/buffer/Deconv3DBufExecution.cpp b/source/backend/opencl/execution/buffer/Deconv3DBufExecution.cpp
+index 292ac16..469f9be 100644
+--- a/source/backend/opencl/execution/buffer/Deconv3DBufExecution.cpp
++++ b/source/backend/opencl/execution/buffer/Deconv3DBufExecution.cpp
+@@ -8,6 +8,7 @@
+ #ifndef MNN_OPENCL_BUFFER_CLOSED
+ 
+ #include "backend/opencl/execution/buffer/Deconv3DBufExecution.hpp"
++#include "backend/opencl/execution/buffer/Conv3DTcCommon.hpp"
+ #include "core/Macro.h"
+ #include "core/Conv3DWeight.hpp"
+ #include "core/TensorUtils.hpp"
+@@ -185,6 +186,40 @@ Deconv3DBufExecution::Deconv3DBufExecution(const std::vector<Tensor*>& inputs,
+         MNN_CHECK_CL_SUCCESS(err, "write Deconv3D bias buffer");
+     }
+ 
++    /* Kernel == stride, no padding (nnU-Net's upsampling): each output voxel
++     * has one source voxel, so the op is a matrix product of the input voxels
++     * with Kvol * Cout columns. NVIDIA sm_70+: on the tensor cores, NC4HW4. */
++    const int nvsm = runtime->getNvComputeCapability(), Kvol = Kd * Kh * Kw, N = Kvol * Cout;
++    if (conv3dTcEnabled() && nvsm >= 70 && mOpenCLBackend->getPrecision() != BackendConfig::Precision_Low &&
++        Kd == mStrideD && Kh == mStrideH && Kw == mStrideW && mPadD == 0 && mPadH == 0 && mPadW == 0 &&
++        Cin % 32 == 0 && Cout % 4 == 0 && N % 32 == 0) {
++        const int BN = (N % 64 == 0) ? 64 : 32, BK = 32, csteps = Cin / BK;
++        const std::set<std::string> tcOptions = {
++            "-DMNN_NV_SM=" + std::to_string(nvsm), "-DBN=" + std::to_string(BN),
++            "-DTC_DECONV_OC4=" + std::to_string(Cout / 4), "-DTC_SD=" + std::to_string(Kd),
++            "-DTC_SH=" + std::to_string(Kh), "-DTC_SW=" + std::to_string(Kw)};
++        mKernelTC = runtime->buildKernel("conv_3d_tc_buf", "conv_3d_buf_tc", tcOptions,
++                                         mOpenCLBackend->getPrecision());
++        if (mKernelTC != nullptr) {
++            std::vector<uint16_t> w16(static_cast<size_t>(N) * Cin, 0);   /* [N/BN][Cin/BK][BK][BN] */
++            conv3d_parallel_for(N, [&](int n) {
++                const int k = n / Cout, oc = n % Cout;
++                for (int ic = 0; ic < Cin; ++ic) {
++                    const size_t row = (static_cast<size_t>(n / BN) * csteps + ic / BK) * BK + ic % BK;
++                    w16[row * BN + n % BN] = float_to_half_rne(w_host[(static_cast<size_t>(ic) * Cout + oc) * Kvol + k]);
++                }
++            });
++            mKernelBuffer16.reset(new cl::Buffer(runtime->context(), CL_MEM_READ_WRITE, w16.size() * 2));
++            cl_int err = runtime->commandQueue().enqueueWriteBuffer(*mKernelBuffer16, CL_TRUE, 0, w16.size() * 2,
++                                                                    w16.data());
++            if (err == CL_SUCCESS) {
++                mTcBN = BN;
++            } else {
++                mKernelBuffer16.reset();
++            }
++        }
++    }
++
+     std::set<std::string> buildOptions;
+     mKernelNC4 = runtime->buildKernel("deconv_3d_buf", "deconv_3d_buf_nc4dhw4",
+                                       buildOptions, mOpenCLBackend->getPrecision());
+@@ -232,6 +267,30 @@ ErrorCode Deconv3DBufExecution::onEncode(const std::vector<Tensor*>& inputs,
+     const auto in_fmt = TensorUtils::getDescribe(in)->dimensionFormat;
+     const bool use_nchw_kernel = (in_fmt != MNN_DATA_FORMAT_NC4HW4);
+ 
++    if (mTcBN > 0 && !use_nchw_kernel && Dout == Din * mStrideD && Hout == Hin * mStrideH && Wout == Win * mStrideW) {
++        const int BM = 128, NT = 256;
++        const long vox = static_cast<long>(Din) * Hin * Win;
++        unit.kernel = mKernelTC;
++        uint32_t idx = 0;
++        cl_int ret = CL_SUCCESS;
++        ret |= unit.kernel->get().setArg(idx++, openCLBuffer(in));
++        ret |= unit.kernel->get().setArg(idx++, *mKernelBuffer16);
++        ret |= unit.kernel->get().setArg(idx++, *mBiasBuffer);
++        ret |= unit.kernel->get().setArg(idx++, openCLBuffer(out));
++        const int iargs[] = {Cinblk, Din, Hin, Win, Din, Hin, Win, 1, 1, 1, 1, 1, 1, 0, 0, 0};
++        for (int v : iargs) {
++            ret |= unit.kernel->get().setArg(idx++, v);
++        }
++        MNN_CHECK_CL_SUCCESS(ret, "setArg Deconv3DBufExecution tc");
++        mGWS = {static_cast<uint32_t>(UP_DIV(vox, BM) * NT),
++                static_cast<uint32_t>(Cout * mKernelD * mKernelH * mKernelW / mTcBN), 1};
++        mLWS = {static_cast<uint32_t>(NT), 1, 1};
++        mOpenCLBackend->recordKernel3d(unit.kernel, mGWS, mLWS);
++        unit.globalWorkSize = {mGWS[0], mGWS[1], mGWS[2]};
++        unit.localWorkSize  = {mLWS[0], mLWS[1], mLWS[2]};
++        return NO_ERROR;
++    }
++
+     if (use_nchw_kernel) {
+         unit.kernel = mKernelNCHW;
+         mMaxWorkGroupSize = mMaxWGS_NCHW;
+diff --git a/source/backend/opencl/execution/buffer/Deconv3DBufExecution.hpp b/source/backend/opencl/execution/buffer/Deconv3DBufExecution.hpp
+index 50c3fa0..ad72c33 100644
+--- a/source/backend/opencl/execution/buffer/Deconv3DBufExecution.hpp
++++ b/source/backend/opencl/execution/buffer/Deconv3DBufExecution.hpp
+@@ -74,6 +74,12 @@ private:
+     std::shared_ptr<cl::Buffer> mKernelBuffer;
+     std::shared_ptr<cl::Buffer> mBiasBuffer;
+ 
++    // kernel == stride on NVIDIA tensor cores (conv_3d_tc_buf.cl, TC_DECONV_OC4),
++    // NC4HW4 in / out; used when mTcBN > 0
++    std::shared_ptr<KernelWrap> mKernelTC = nullptr;
++    std::shared_ptr<cl::Buffer> mKernelBuffer16;
++    int mTcBN = 0;
++
+     std::shared_ptr<KernelWrap> mKernelNC4  = nullptr;
+     std::shared_ptr<KernelWrap> mKernelNCHW = nullptr;
+     uint32_t mMaxWGS_NC4  = 1;
+diff --git a/source/backend/opencl/execution/buffer/InstanceNormBufExecution.cpp b/source/backend/opencl/execution/buffer/InstanceNormBufExecution.cpp
+index 96f47ca..e29ab54 100644
+--- a/source/backend/opencl/execution/buffer/InstanceNormBufExecution.cpp
++++ b/source/backend/opencl/execution/buffer/InstanceNormBufExecution.cpp
+@@ -3,7 +3,7 @@
+ //  MNN
+ //
+ //  One-input InstanceNorm (ONNX InstanceNormalization, converted with
+-//  MNN_INSTANCENORM_NATIVE=1) on the NC4HW4 buffer layout: the statistics
++//  MNN_INSTANCENORM_NATIVE=1; an optional second input is a residual) on the NC4HW4 buffer layout: the statistics
+ //  are computed here, with no reshape / layout change around the op. See
+ //  instancenorm_buf.cl.
+ //
+@@ -59,7 +59,8 @@ public:
+         }
+         const int rows = cblocks * batch;
+         const int kLocal = 256;
+-        const int chunk4 = kLocal * 8;    // float4s per work-group (8 per work-item)
++        const int kPer   = 8;             // float4s per work-item
++        const int chunk4 = kLocal * kPer; // float4s per work-group
+         const int chunks = UP_DIV(area, chunk4);
+ 
+         const size_t statsBytes = static_cast<size_t>(rows) * chunks * 3 * 4 * sizeof(float);
+@@ -73,10 +74,13 @@ public:
+             mRowBytes = rowBytes;
+         }
+ 
+-        std::set<std::string> options = {"-DSPLIT_LOCAL=" + std::to_string(kLocal)};
++        std::set<std::string> options = {"-DSPLIT_LOCAL=" + std::to_string(kLocal), "-DPER_ITEM=" + std::to_string(kPer)};
+         if (mRelu) {
+             options.insert("-DRELU");
+         }
++        if (inputs.size() == 2) {
++            options.insert("-DRESIDUAL");
++        }
+         mUnits.resize(3);
+         cl_int ret = CL_SUCCESS;
+ 
+@@ -108,10 +112,9 @@ public:
+         ret |= fin.kernel->get().setArg(idx++, *mGamma);
+         ret |= fin.kernel->get().setArg(idx++, *mBeta);
+         ret |= fin.kernel->get().setArg(idx++, chunks);
+-        ret |= fin.kernel->get().setArg(idx++, rows);
+         ret |= fin.kernel->get().setArg(idx++, batch);
+         ret |= fin.kernel->get().setArg(idx++, mEpsilon);
+-        std::vector<uint32_t> gws1 = {static_cast<uint32_t>(ROUND_UP(rows, 64)), 1};
++        std::vector<uint32_t> gws1 = {static_cast<uint32_t>(rows * 64), 1};
+         std::vector<uint32_t> lws1 = {64, 1};
+         mOpenCLBackend->recordKernel2d(fin.kernel, gws1, lws1);
+         fin.globalWorkSize = {gws1[0], gws1[1]};
+@@ -131,6 +134,9 @@ public:
+         ret |= norm.kernel->get().setArg(idx++, *mRow);
+         ret |= norm.kernel->get().setArg(idx++, area);
+         ret |= norm.kernel->get().setArg(idx++, mSlope);
++        if (inputs.size() == 2) {
++            ret |= norm.kernel->get().setArg(idx++, openCLBuffer(inputs[1]));
++        }
+         MNN_CHECK_CL_SUCCESS(ret, "setArg InstanceNormBufExecution");
+         std::vector<uint32_t> gws2 = {static_cast<uint32_t>(ROUND_UP(area, 256)), g1};
+         std::vector<uint32_t> lws2 = {256, 1};
+@@ -154,11 +160,17 @@ public:
+     virtual ~InstanceNormBufCreator() = default;
+     virtual Execution* onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                                 const MNN::Op* op, Backend* backend) const override {
+-        // only the one-input form (statistics computed by the op) on NC4HW4
+-        if (inputs.size() != 1 || op->main_as_BatchNorm() == nullptr ||
+-            TensorUtils::getDescribe(inputs[0])->dimensionFormat != MNN_DATA_FORMAT_NC4HW4) {
++        // only the form whose statistics are computed by the op, on NC4HW4: x, and
++        // optionally a residual of the same shape (added before the fused ReLU)
++        if (inputs.empty() || inputs.size() > 2 || op->main_as_BatchNorm() == nullptr) {
+             return nullptr;
+         }
++        for (auto t : inputs) {
++            if (TensorUtils::getDescribe(t)->dimensionFormat != MNN_DATA_FORMAT_NC4HW4 ||
++                t->elementSize() != inputs[0]->elementSize()) {
++                return nullptr;
++            }
++        }
+         OPENCL_CREATOR_CHECK(new InstanceNormBufExecution(op, backend));
+     }
+ };
+diff --git a/source/backend/opencl/execution/buffer/Pool3DBufExecution.cpp b/source/backend/opencl/execution/buffer/Pool3DBufExecution.cpp
+new file mode 100644
+index 0000000..0b10882
+--- /dev/null
++++ b/source/backend/opencl/execution/buffer/Pool3DBufExecution.cpp
+@@ -0,0 +1,78 @@
++//
++//  Pool3DBufExecution.cpp
++//  MNN
++//
++//  Average Pooling3D with kernel == stride and no padding, on NC4HW4 buffers.
++//  GeometryPooling3D sends only that form here; every other one is decomposed
++//  into 2D poolings.
++//
++
++#ifndef MNN_OPENCL_BUFFER_CLOSED
++
++#include "backend/opencl/execution/image/CommonExecution.hpp"
++#include "core/Macro.h"
++#include "core/TensorUtils.hpp"
++
++namespace MNN {
++namespace OpenCL {
++
++class Pool3DBufExecution : public CommonExecution {
++public:
++    Pool3DBufExecution(const MNN::Op* op, Backend* backend) : CommonExecution(backend, op) {
++        mOpenCLBackend = static_cast<OpenCLBackend*>(backend);
++        auto p = op->main_as_Pool3D();
++        for (int i = 0; i < 3; ++i) {
++            mK[i] = p->kernels()->Get(i);
++        }
++    }
++    virtual ~Pool3DBufExecution() = default;
++
++    virtual ErrorCode onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
++        auto runtime = mOpenCLBackend->getOpenCLRuntime();
++        auto out = outputs[0];
++        mUnits.resize(1);
++        auto& unit = mUnits[0];
++        const std::set<std::string> options = {"-DKD=" + std::to_string(mK[0]), "-DKH=" + std::to_string(mK[1]),
++                                               "-DKW=" + std::to_string(mK[2])};
++        unit.kernel = runtime->buildKernel("pool3d_buf", "pool3d_avg", options, mOpenCLBackend->getPrecision());
++        if (nullptr == unit.kernel) {
++            return NOT_SUPPORT;
++        }
++        const int D = out->length(2), H = out->length(3), W = out->length(4), cb = UP_DIV(out->length(1), 4);
++        uint32_t idx = 0;
++        cl_int ret = CL_SUCCESS;
++        ret |= unit.kernel->get().setArg(idx++, openCLBuffer(inputs[0]));
++        ret |= unit.kernel->get().setArg(idx++, openCLBuffer(out));
++        for (int v : {D, H, W, cb}) {
++            ret |= unit.kernel->get().setArg(idx++, v);
++        }
++        MNN_CHECK_CL_SUCCESS(ret, "setArg Pool3DBufExecution");
++        std::vector<uint32_t> gws = {static_cast<uint32_t>(ROUND_UP(W, 16)), static_cast<uint32_t>(ROUND_UP(H, 4)),
++                                     static_cast<uint32_t>(D * cb)};
++        std::vector<uint32_t> lws = {16, 4, 1};
++        mOpenCLBackend->recordKernel3d(unit.kernel, gws, lws);
++        unit.globalWorkSize = {gws[0], gws[1], gws[2]};
++        unit.localWorkSize  = {lws[0], lws[1], lws[2]};
++        return NO_ERROR;
++    }
++
++private:
++    OpenCLBackend* mOpenCLBackend = nullptr;
++    int mK[3] = {1, 1, 1};
++};
++
++class Pool3DBufCreator : public OpenCLBackend::Creator {
++public:
++    virtual ~Pool3DBufCreator() = default;
++    virtual Execution* onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
++                                const MNN::Op* op, Backend* backend) const override {
++        OPENCL_CREATOR_CHECK(new Pool3DBufExecution(op, backend));
++    }
++};
++
++REGISTER_OPENCL_OP_CREATOR(Pool3DBufCreator, OpType_Pooling3D, BUFFER);
++
++} // namespace OpenCL
++} // namespace MNN
++
++#endif /* MNN_OPENCL_BUFFER_CLOSED */
+diff --git a/source/backend/opencl/execution/cl/conv_3d_buf.cl b/source/backend/opencl/execution/cl/conv_3d_buf.cl
+index cef7a7a..e6fe6f1 100644
+--- a/source/backend/opencl/execution/cl/conv_3d_buf.cl
++++ b/source/backend/opencl/execution/cl/conv_3d_buf.cl
+@@ -596,3 +596,15 @@ __kernel void conv_3d_buf_opt(__private const int global_size_dim0,
+         }
+     }
+ }
++
++/* two NC4DHW4 tensors, one behind the other along the channel blocks: the
++ * input of a two-input Conv3D for the kernels above, which read one buffer */
++__kernel void conv_3d_concat(__global const FLOAT4* restrict in0,
++                             __global const FLOAT4* restrict in1,
++                             __global FLOAT4* restrict out,
++                             __private const int n0,
++                             __private const int n1) {
++    const int i = get_global_id(0);
++    if (i >= n0 + n1) return;
++    out[i] = i < n0 ? in0[i] : in1[i - n0];
++}
+diff --git a/source/backend/opencl/execution/cl/conv_3d_buf_mnn_cl.cpp b/source/backend/opencl/execution/cl/conv_3d_buf_mnn_cl.cpp
+index 8b14437..aedd9f9 100644
+--- a/source/backend/opencl/execution/cl/conv_3d_buf_mnn_cl.cpp
++++ b/source/backend/opencl/execution/cl/conv_3d_buf_mnn_cl.cpp
+@@ -544,6 +544,17 @@ const char* conv_3d_buf =
+ " }\n"
+ " }\n"
+ "}\n"
++"/* two NC4DHW4 tensors,one behind the other along the channel blocks: the\n"
++"*input of a two-input Conv3D for the kernels above,which read one buffer */\n"
++"__kernel void conv_3d_concat(__global const FLOAT4* restrict in0,\n"
++" __global const FLOAT4* restrict in1,\n"
++" __global FLOAT4* restrict out,\n"
++" __private const int n0,\n"
++" __private const int n1) {\n"
++" const int i=get_global_id(0);\n"
++" if (i >= n0+n1) return;\n"
++" out[i]=i<n0 ? in0[i] : in1[i-n0];\n"
++"}\n"
+ ;
+ #endif
+ }
+diff --git a/source/backend/opencl/execution/cl/conv_3d_tc_buf.cl b/source/backend/opencl/execution/cl/conv_3d_tc_buf.cl
+index 0758777..0307636 100644
+--- a/source/backend/opencl/execution/cl/conv_3d_tc_buf.cl
++++ b/source/backend/opencl/execution/cl/conv_3d_tc_buf.cl
+@@ -32,6 +32,24 @@
+  * multiple of BK (the input's channel blocks past in_cblock read as 0, the
+  * packed weights are 0 there).
+  *
++ * Variants of the same GEMM (host-side build options):
++ *
++ *   TC_FLAT_CIN=<Cin>  NCHW input with few channels (a network's first
++ *                      convolution): K = kernel position * Cin + channel is
++ *                      packed densely into BK-wide steps instead of padding
++ *                      every kernel position to BK channels (Cin 1: 1 step
++ *                      instead of 27). Weights W16[Cout/BN][steps][BK][BN],
++ *                      with TC_KH / TC_KW the kernel size.
++ *   TC_DECONV_OC4=<Cout/4>  transposed convolution with kernel == stride and
++ *                      no padding: M = input voxels, N = Kvol * Cout, a 1x1x1
++ *                      GEMM whose output rows are scattered to the Kvol
++ *                      output voxels of each input voxel (TC_SD, TC_SH,
++ *                      TC_SW the stride). out_d/h/w are the input's dims.
++ *   TC_IN2=<blocks>    the input's channels are split over two buffers (a
++ *                      decoder's Concat, read in place): the first <blocks>
++ *                      channel blocks (a multiple of BK / 4) in `input`, the
++ *                      others in `input2`.
++ *
+  * Global size (ceil(M/BM) * NT, Cout/BN), local size (NT, 1).
+  */
+ #ifdef MNN_NV_SM
+@@ -167,17 +185,47 @@ static inline void cp_async_wait_all(void) {
+ /* the input: NC4DHW4 float4s, or (TC_NCHW_IN) the planar NCHW floats of a
+  * network input read in place; in_cb is the channel-block count (NC4DHW4) or
+  * the channel count (NCHW) */
++#ifdef TC_FLAT_CIN
++#define TC_NCHW_IN
++#endif
+ #ifdef TC_NCHW_IN
+ #define TC_INPUT_T float
+ #else
+ #define TC_INPUT_T float4
+ #endif
+ 
+-static inline void load_a(const int s, float4* ra, __global const TC_INPUT_T* restrict input, const int in_cb,
++static inline void load_a(const int s, float4* ra, __global const TC_INPUT_T* restrict input1,
++                          __global const TC_INPUT_T* restrict input2, const int in_cb,
+                           const int q0, const bool mvalid, const int iz0, const int iy0, const int ix0,
+                           const int in_d, const int in_h, const int in_w, const int in_dhw,
+                           const int kvol, const int kh, const int kw) {
++#ifdef TC_FLAT_CIN
++#pragma unroll
++    for (int i = 0; i < QPT; ++i) {
++        float t[4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const int e  = s * BK + (q0 + i * TPV) * 4 + j;
++            const int kp = e / TC_FLAT_CIN, c = e - kp * TC_FLAT_CIN;
++            const int kz = kp / (TC_KH * TC_KW), kr = kp - kz * TC_KH * TC_KW;
++            const int iz = iz0 + kz, iy = iy0 + kr / TC_KW, ix = ix0 + kr % TC_KW;
++            const bool v = mvalid && kp < kvol && iz >= 0 && iz < in_d && iy >= 0 && iy < in_h && ix >= 0 && ix < in_w;
++            const size_t o = v ? (size_t)c * in_dhw + (iz * in_h + iy) * in_w + ix : 0;
++            const float f = input1[o];
++            t[j] = v ? f : 0.0f;
++        }
++        ra[i] = (float4)(t[0], t[1], t[2], t[3]);
++    }
++#else
+     const int cc   = s / kvol;
++#ifdef TC_IN2
++    const bool second = cc * (BK / 4) >= TC_IN2;
++    __global const TC_INPUT_T* restrict input = second ? input2 : input1;
++    const int cb0 = second ? TC_IN2 : 0;
++#else
++    __global const TC_INPUT_T* restrict input = input1;
++    const int cb0 = 0;
++#endif
+     const int kpos = s - cc * kvol;
+     const int kz   = kpos / (kh * kw);
+     const int kr   = kpos - kz * kh * kw;
+@@ -188,7 +236,7 @@ static inline void load_a(const int s, float4* ra, __global const TC_INPUT_T* re
+     const int sp = (iz * in_h + iy) * in_w + ix;
+ #pragma unroll
+     for (int i = 0; i < QPT; ++i) {
+-        const int cb = cc * (BK / 4) + q0 + i * TPV;
++        const int cb = cc * (BK / 4) + q0 + i * TPV - cb0;
+ #if defined(TC_NCHW_IN)
+         const size_t o = (size_t)(cb * 4) * in_dhw + sp;
+         const int c = cb * 4;
+@@ -199,11 +247,12 @@ static inline void load_a(const int s, float4* ra, __global const TC_INPUT_T* re
+ #elif defined(TC_PAD_CIN)
+         /* Cin % BK != 0 only: the guard costs the other layers ~2x (the
+          * loads lose their vectorized form) */
+-        ra[i] = (v && cb < in_cb) ? input[(size_t)cb * in_dhw + sp] : (float4)(0.0f);
++        ra[i] = (v && cb + cb0 < in_cb) ? input[(size_t)cb * in_dhw + sp] : (float4)(0.0f);
+ #else
+         ra[i] = v ? input[(size_t)cb * in_dhw + sp] : (float4)(0.0f);
+ #endif
+     }
++#endif
+ }
+ 
+ static inline void store_a(const float4* ra, __local ushort* as, const int vm, const int q0) {
+@@ -267,7 +316,14 @@ void conv_3d_buf_tc(__global const TC_INPUT_T* restrict input,
+                     __private const int sw,
+                     __private const int pd,
+                     __private const int ph,
+-                    __private const int pw) {
++                    __private const int pw
++#ifdef TC_IN2
++                    , __global const TC_INPUT_T* restrict input2
++#endif
++                    ) {
++#ifndef TC_IN2
++    __global const TC_INPUT_T* restrict input2 = input;
++#endif
+     /* 32-byte aligned: wmma/ldmatrix/cp.async need aligned tile rows, and
+      * the compiler would otherwise align a __local ushort[] to 2 bytes */
+     __local uint4 smem4[(SMEM + 15) / 16] __attribute__((aligned(32)));
+@@ -300,7 +356,9 @@ void conv_3d_buf_tc(__global const TC_INPUT_T* restrict input,
+     const int ix0 = ow * sw - pw;
+ 
+     const int kvol   = kd * kh * kw;
+-#ifdef TC_NCHW_IN
++#if defined(TC_FLAT_CIN)
++    const int nsteps = (kvol * TC_FLAT_CIN + BK - 1) / BK;
++#elif defined(TC_NCHW_IN)
+     const int nsteps = kvol * ((in_cblock + BK - 1) / BK);       /* in_cblock = Cin */
+ #else
+     const int nsteps = kvol * ((in_cblock * 4 + BK - 1) / BK);
+@@ -331,7 +389,7 @@ void conv_3d_buf_tc(__global const TC_INPUT_T* restrict input,
+ #endif
+ 
+     /* prologue: step 0 into buffer 0 */
+-    load_a(0, ra, input, in_cblock, q0, mvalid, iz0, iy0, ix0, in_d, in_h, in_w, in_dhw, kvol, kh, kw);
++    load_a(0, ra, input, input2, in_cblock, q0, mvalid, iz0, iy0, ix0, in_d, in_h, in_w, in_dhw, kvol, kh, kw);
+ #if TC_CPASYNC
+     copy_b(wblk, Bs, tid);
+ #else
+@@ -356,7 +414,7 @@ void conv_3d_buf_tc(__global const TC_INPUT_T* restrict input,
+ #else
+             load_b(wblk + (size_t)(s + 1) * NBV, rb, tid);
+ #endif
+-            load_a(s + 1, ra, input, in_cblock, q0, mvalid, iz0, iy0, ix0, in_d, in_h, in_w, in_dhw, kvol, kh, kw);
++            load_a(s + 1, ra, input, input2, in_cblock, q0, mvalid, iz0, iy0, ix0, in_d, in_h, in_w, in_dhw, kvol, kh, kw);
+         }
+ #pragma unroll
+         for (int kk = 0; kk < BK / 16; ++kk) {
+@@ -438,7 +496,15 @@ void conv_3d_buf_tc(__global const TC_INPUT_T* restrict input,
+         for (int i = 0; i < (BN / 4) / TPV; ++i) {
+             const int oq  = q0 + i * TPV;
+             const int ocb = nblk * (BN / 4) + oq;
++#ifdef TC_DECONV_OC4
++            const int kp = ocb / TC_DECONV_OC4, oc = ocb - kp * TC_DECONV_OC4;
++            const int kz = kp / (TC_SH * TC_SW), kr = kp - kz * (TC_SH * TC_SW);
++            const int o = ((od * TC_SD + kz) * (out_h * TC_SH) + oh * TC_SH + kr / TC_SW) * (out_w * TC_SW) +
++                          ow * TC_SW + kr % TC_SW;
++            output[(size_t)oc * out_dhw * (TC_SD * TC_SH * TC_SW) + o] = vload4(0, Cs + vm * LDC + oq * 4) + bias[oc];
++#else
+             output[(size_t)ocb * out_dhw + m] = vload4(0, Cs + vm * LDC + oq * 4) + bias[ocb];
++#endif
+         }
+     }
+ }
+diff --git a/source/backend/opencl/execution/cl/conv_3d_tc_buf_mnn_cl.cpp b/source/backend/opencl/execution/cl/conv_3d_tc_buf_mnn_cl.cpp
+index d291559..5f291e3 100644
+--- a/source/backend/opencl/execution/cl/conv_3d_tc_buf_mnn_cl.cpp
++++ b/source/backend/opencl/execution/cl/conv_3d_tc_buf_mnn_cl.cpp
+@@ -36,6 +36,24 @@ const char* conv_3d_tc_buf =
+ "*multiple of BK (the input's channel blocks past in_cblock read as 0,the\n"
+ "*packed weights are 0 there).\n"
+ " *\n"
++"*Variants of the same GEMM (host-side build options):\n"
++" *\n"
++"*TC_FLAT_CIN=<Cin> NCHW input with few channels (a network's first\n"
++"*convolution): K=kernel position*Cin+channel is\n"
++"*packed densely into BK-wide steps instead of padding\n"
++"*every kernel position to BK channels (Cin 1: 1 step\n"
++"*instead of 27). Weights W16[Cout/BN][steps][BK][BN],\n"
++"*with TC_KH/TC_KW the kernel size.\n"
++"*TC_DECONV_OC4=<Cout/4> transposed convolution with kernel == stride and\n"
++"*no padding: M=input voxels,N=Kvol*Cout,a 1x1x1\n"
++"*GEMM whose output rows are scattered to the Kvol\n"
++"*output voxels of each input voxel (TC_SD,TC_SH,\n"
++"*TC_SW the stride). out_d/h/w are the input's dims.\n"
++"*TC_IN2=<blocks> the input's channels are split over two buffers (a\n"
++"*decoder's Concat,read in place): the first <blocks>\n"
++"*channel blocks (a multiple of BK/4) in `input`,the\n"
++"*others in `input2`.\n"
++" *\n"
+ "*Global size (ceil(M/BM)*NT,Cout/BN),local size (NT,1).\n"
+ " */\n"
+ "#ifdef MNN_NV_SM\n"
+@@ -158,16 +176,46 @@ const char* conv_3d_tc_buf =
+ "/* the input: NC4DHW4 float4s,or (TC_NCHW_IN) the planar NCHW floats of a\n"
+ "*network input read in place; in_cb is the channel-block count (NC4DHW4) or\n"
+ "*the channel count (NCHW) */\n"
++"#ifdef TC_FLAT_CIN\n"
++"#define TC_NCHW_IN\n"
++"#endif\n"
+ "#ifdef TC_NCHW_IN\n"
+ "#define TC_INPUT_T float\n"
+ "#else\n"
+ "#define TC_INPUT_T float4\n"
+ "#endif\n"
+-"static inline void load_a(const int s,float4* ra,__global const TC_INPUT_T* restrict input,const int in_cb,\n"
++"static inline void load_a(const int s,float4* ra,__global const TC_INPUT_T* restrict input1,\n"
++" __global const TC_INPUT_T* restrict input2,const int in_cb,\n"
+ " const int q0,const bool mvalid,const int iz0,const int iy0,const int ix0,\n"
+ " const int in_d,const int in_h,const int in_w,const int in_dhw,\n"
+ " const int kvol,const int kh,const int kw) {\n"
++"#ifdef TC_FLAT_CIN\n"
++"#pragma unroll\n"
++" for (int i=0; i<QPT; ++i) {\n"
++" float t[4];\n"
++"#pragma unroll\n"
++" for (int j=0; j<4; ++j) {\n"
++" const int e=s*BK+(q0+i*TPV)*4+j;\n"
++" const int kp=e/TC_FLAT_CIN,c=e-kp*TC_FLAT_CIN;\n"
++" const int kz=kp/(TC_KH*TC_KW),kr=kp-kz*TC_KH*TC_KW;\n"
++" const int iz=iz0+kz,iy=iy0+kr/TC_KW,ix=ix0+kr % TC_KW;\n"
++" const bool v=mvalid && kp<kvol && iz >= 0 && iz<in_d && iy >= 0 && iy<in_h && ix >= 0 && ix<in_w;\n"
++" const size_t o=v ? (size_t)c*in_dhw+(iz*in_h+iy)*in_w+ix : 0;\n"
++" const float f=input1[o];\n"
++" t[j]=v ? f : 0.0f;\n"
++" }\n"
++" ra[i]=(float4)(t[0],t[1],t[2],t[3]);\n"
++" }\n"
++"#else\n"
+ " const int cc=s/kvol;\n"
++"#ifdef TC_IN2\n"
++" const bool second=cc*(BK/4) >= TC_IN2;\n"
++" __global const TC_INPUT_T* restrict input=second ? input2 : input1;\n"
++" const int cb0=second ? TC_IN2 : 0;\n"
++"#else\n"
++" __global const TC_INPUT_T* restrict input=input1;\n"
++" const int cb0=0;\n"
++"#endif\n"
+ " const int kpos=s-cc*kvol;\n"
+ " const int kz=kpos/(kh*kw);\n"
+ " const int kr=kpos-kz*kh*kw;\n"
+@@ -178,7 +226,7 @@ const char* conv_3d_tc_buf =
+ " const int sp=(iz*in_h+iy)*in_w+ix;\n"
+ "#pragma unroll\n"
+ " for (int i=0; i<QPT; ++i) {\n"
+-" const int cb=cc*(BK/4)+q0+i*TPV;\n"
++" const int cb=cc*(BK/4)+q0+i*TPV-cb0;\n"
+ "#if defined(TC_NCHW_IN)\n"
+ " const size_t o=(size_t)(cb*4)*in_dhw+sp;\n"
+ " const int c=cb*4;\n"
+@@ -189,11 +237,12 @@ const char* conv_3d_tc_buf =
+ "#elif defined(TC_PAD_CIN)\n"
+ " /* Cin % BK != 0 only: the guard costs the other layers ~2x (the\n"
+ "*loads lose their vectorized form) */\n"
+-" ra[i]=(v && cb<in_cb) ? input[(size_t)cb*in_dhw+sp] : (float4)(0.0f);\n"
++" ra[i]=(v && cb+cb0<in_cb) ? input[(size_t)cb*in_dhw+sp] : (float4)(0.0f);\n"
+ "#else\n"
+ " ra[i]=v ? input[(size_t)cb*in_dhw+sp] : (float4)(0.0f);\n"
+ "#endif\n"
+ " }\n"
++"#endif\n"
+ "}\n"
+ "static inline void store_a(const float4* ra,__local ushort* as,const int vm,const int q0) {\n"
+ "#pragma unroll\n"
+@@ -253,7 +302,14 @@ const char* conv_3d_tc_buf =
+ " __private const int sw,\n"
+ " __private const int pd,\n"
+ " __private const int ph,\n"
+-" __private const int pw) {\n"
++" __private const int pw\n"
++"#ifdef TC_IN2\n"
++" ,__global const TC_INPUT_T* restrict input2\n"
++"#endif\n"
++" ) {\n"
++"#ifndef TC_IN2\n"
++" __global const TC_INPUT_T* restrict input2=input;\n"
++"#endif\n"
+ " /* 32-byte aligned: wmma/ldmatrix/cp.async need aligned tile rows,and\n"
+ "*the compiler would otherwise align a __local ushort[] to 2 bytes */\n"
+ " __local uint4 smem4[(SMEM+15)/16] __attribute__((aligned(32)));\n"
+@@ -282,7 +338,9 @@ const char* conv_3d_tc_buf =
+ " const int iy0=oh*sh-ph;\n"
+ " const int ix0=ow*sw-pw;\n"
+ " const int kvol=kd*kh*kw;\n"
+-"#ifdef TC_NCHW_IN\n"
++"#if defined(TC_FLAT_CIN)\n"
++" const int nsteps=(kvol*TC_FLAT_CIN+BK-1)/BK;\n"
++"#elif defined(TC_NCHW_IN)\n"
+ " const int nsteps=kvol*((in_cblock+BK-1)/BK); /* in_cblock=Cin */\n"
+ "#else\n"
+ " const int nsteps=kvol*((in_cblock*4+BK-1)/BK);\n"
+@@ -310,7 +368,7 @@ const char* conv_3d_tc_buf =
+ " uint4 rb[BPT];\n"
+ "#endif\n"
+ " /* prologue: step 0 into buffer 0 */\n"
+-" load_a(0,ra,input,in_cblock,q0,mvalid,iz0,iy0,ix0,in_d,in_h,in_w,in_dhw,kvol,kh,kw);\n"
++" load_a(0,ra,input,input2,in_cblock,q0,mvalid,iz0,iy0,ix0,in_d,in_h,in_w,in_dhw,kvol,kh,kw);\n"
+ "#if TC_CPASYNC\n"
+ " copy_b(wblk,Bs,tid);\n"
+ "#else\n"
+@@ -334,7 +392,7 @@ const char* conv_3d_tc_buf =
+ "#else\n"
+ " load_b(wblk+(size_t)(s+1)*NBV,rb,tid);\n"
+ "#endif\n"
+-" load_a(s+1,ra,input,in_cblock,q0,mvalid,iz0,iy0,ix0,in_d,in_h,in_w,in_dhw,kvol,kh,kw);\n"
++" load_a(s+1,ra,input,input2,in_cblock,q0,mvalid,iz0,iy0,ix0,in_d,in_h,in_w,in_dhw,kvol,kh,kw);\n"
+ " }\n"
+ "#pragma unroll\n"
+ " for (int kk=0; kk<BK/16; ++kk) {\n"
+@@ -414,7 +472,15 @@ const char* conv_3d_tc_buf =
+ " for (int i=0; i<(BN/4)/TPV; ++i) {\n"
+ " const int oq=q0+i*TPV;\n"
+ " const int ocb=nblk*(BN/4)+oq;\n"
++"#ifdef TC_DECONV_OC4\n"
++" const int kp=ocb/TC_DECONV_OC4,oc=ocb-kp*TC_DECONV_OC4;\n"
++" const int kz=kp/(TC_SH*TC_SW),kr=kp-kz*(TC_SH*TC_SW);\n"
++" const int o=((od*TC_SD+kz)*(out_h*TC_SH)+oh*TC_SH+kr/TC_SW)*(out_w*TC_SW) +\n"
++" ow*TC_SW+kr % TC_SW;\n"
++" output[(size_t)oc*out_dhw*(TC_SD*TC_SH*TC_SW)+o]=vload4(0,Cs+vm*LDC+oq*4)+bias[oc];\n"
++"#else\n"
+ " output[(size_t)ocb*out_dhw+m]=vload4(0,Cs+vm*LDC+oq*4)+bias[ocb];\n"
++"#endif\n"
+ " }\n"
+ " }\n"
+ "}\n"
+diff --git a/source/backend/opencl/execution/cl/conv_3d_tc_halo_buf.cl b/source/backend/opencl/execution/cl/conv_3d_tc_halo_buf.cl
+new file mode 100644
+index 0000000..f536e9f
+--- /dev/null
++++ b/source/backend/opencl/execution/cl/conv_3d_tc_halo_buf.cl
+@@ -0,0 +1,391 @@
++/*
++ * Tensor-core Conv3D for 3x3x3 kernels, by output bricks with a shared input
++ * halo (NVIDIA sm_70+, inline PTX WMMA; see conv_3d_tc_buf.cl
++ * for the general kernel, whose arguments and weight packing this one takes).
++ *
++ * The general kernel gathers a BM x BK input tile for every kernel position,
++ * 27 per channel chunk, although neighboring positions read mostly the same
++ * voxels; that gather, not the tensor cores, limits it. Here a work-group
++ * computes a brick of TZ x TY x 16 output voxels and keeps the brick plus its
++ * one-voxel halo, (TZ+2) x (TY+2) x 18, of 32 channels in local memory: one
++ * gather per channel chunk. A 16-voxel run along x is a WMMA A fragment at any
++ * offset, so kernel position (kz, ky, kx) is only another start address.
++ *
++ *  - The tile is read-only while the 27 positions run, so they need no barrier.
++ *  - Weights go from global memory into WMMA fragments (wmma.load ... global),
++ *    one position ahead.
++ *  - Rows are LDA = 40 half floats apart, not 32, against local bank conflicts.
++ *  - Input quads load from an always valid address and are zeroed after:
++ *    a guarded load would be split into four scalar ones.
++ *
++ * The products are accumulated in the order of the general kernel: same bits.
++ * The host requires Cin % 32 == 0, Cout % BN == 0, kernel 3x3x3. Strides
++ * (SZ, SY, SX) widen the tile; a fragment's rows are then SX tile rows apart.
++ *
++ * TC_SLAB (with SH, SW, the output's height and width, and stride 1) is the
++ * form for the deepest layers, of a few hundred voxels, where rows are shorter
++ * than 16 and the general kernel's few work-groups spend their time waiting for
++ * one barrier per step. The tile is a slab of TZ slices padded by one voxel on
++ * all sides. Any 16 consecutive positions of the padded slab form an A
++ * fragment, at every kernel offset; the outputs at padding positions are
++ * computed and dropped. NSP work-groups share a weight block of BN columns, for
++ * more parallelism, and QK weight steps are in flight.
++ * Global size (ceil(D/TZ) * NT, Cout/BN * NSP).
++ *
++ * Global size (ceil(W/16) * ceil(H/TY) * ceil(D/TZ) * NT, Cout/BN), local (NT, 1).
++ */
++#ifdef MNN_NV_SM
++
++static inline uint lds_addr(__local const void* p) { return (uint)(size_t)p; }
++static inline void wmma_lda(uint* a, uint addr, int ldm) {
++    asm volatile("wmma.load.a.sync.aligned.row.m16n16k16.shared.f16 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8], %9;"
++                 : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]), "=r"(a[4]), "=r"(a[5]), "=r"(a[6]), "=r"(a[7])
++                 : "r"(addr), "r"(ldm));
++}
++static inline void wmma_ldbg(uint* b, __global const void* p, int ldm) {
++    asm volatile("wmma.load.b.sync.aligned.row.m16n16k16.global.f16 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8], %9;"
++                 : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]), "=r"(b[4]), "=r"(b[5]), "=r"(b[6]), "=r"(b[7])
++                 : "l"(p), "r"(ldm));
++}
++static inline void wmma_mma(float* c, const uint* a, const uint* b) {
++    asm volatile("wmma.mma.sync.aligned.row.row.m16n16k16.f32.f32 "
++                 "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11,%12,%13,%14,%15}, "
++                 "{%16,%17,%18,%19,%20,%21,%22,%23}, {%0,%1,%2,%3,%4,%5,%6,%7};"
++                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
++                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(a[4]), "r"(a[5]), "r"(a[6]), "r"(a[7]),
++                   "r"(b[0]), "r"(b[1]), "r"(b[2]), "r"(b[3]), "r"(b[4]), "r"(b[5]), "r"(b[6]), "r"(b[7]));
++}
++static inline void wmma_stc(uint addr, const float* c, int ldm) {
++    asm volatile("wmma.store.d.sync.aligned.row.m16n16k16.shared.f32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8}, %9;"
++                 :: "r"(addr), "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]), "f"(c[4]), "f"(c[5]), "f"(c[6]), "f"(c[7]),
++                    "r"(ldm) : "memory");
++}
++
++#ifdef TC_SLAB
++#ifndef BN
++#define BN 64
++#endif
++#define BK 32
++#ifndef NSP
++#define NSP 2      /* work-groups per weight block of BN columns */
++#endif
++#define BNW (BN / NSP)
++#ifndef FM
++#define FM 3
++#endif
++#ifndef QK
++#define QK 1
++#endif
++#define FN (BNW / 16)
++#define HX (SW + 2)
++#define HY (SH + 2)
++#define HZ (TZ + 2)
++#define HV (HX * HY * HZ)
++#define SPAN (((TZ - 1) * HY + SH - 1) * HX + SW)
++#define NWM ((SPAN + 16 * FM - 1) / (16 * FM))
++#define NT (32 * NWM)
++#define BM (16 * FM * NWM)
++#ifndef LDA
++#define LDA (BK + 8)
++#endif
++#define LDC (BNW + 4)
++#define ROWS (BM + 2 * (HX * HY + HX + 1))
++#define NQ (HV * BK / 4)
++#define QT ((NQ + NT - 1) / NT)
++#define QB 4
++#define NBV (BK * BN / 8)
++#define SMEM_A (ROWS * LDA * 2)
++#define SMEM_C (BM * LDC * 4)
++#define SMEM (SMEM_A > SMEM_C ? SMEM_A : SMEM_C)
++
++/* the weights of QK kernel positions, from global memory into B fragments */
++static inline void load_w(uint b[QK][2][FN][8], __global const ushort* wt) {
++#pragma unroll
++    for (int q = 0; q < QK; ++q)
++#pragma unroll
++        for (int kk = 0; kk < 2; ++kk)
++#pragma unroll
++            for (int j = 0; j < FN; ++j) wmma_ldbg(b[q][kk][j], wt + (q * 32 + kk * 16) * BN + j * 16, BN);
++}
++
++__kernel __attribute__((reqd_work_group_size(NT, 1, 1)))
++void conv_3d_buf_tc_slab(__global const float4* restrict input, __global const uint4* restrict weight16,
++                    __global const float4* restrict bias, __global float4* restrict output,
++                    __private const int in_cblock, __private const int in_d, __private const int in_h,
++                    __private const int in_w, __private const int out_d, __private const int out_h,
++                    __private const int out_w, __private const int kd, __private const int kh, __private const int kw,
++                    __private const int sd, __private const int sh, __private const int sw,
++                    __private const int pd, __private const int ph, __private const int pw
++#ifdef TC_IN2
++                    , __global const float4* restrict input2
++#endif
++                    ) {
++    __local uint4 smem4[(SMEM + 15) / 16] __attribute__((aligned(64)));
++    __local ushort* As = (__local ushort*)smem4;
++    __local float* Cs  = (__local float*)smem4;
++    const int tid = get_local_id(0), wm = tid >> 5;
++    const int g1 = get_group_id(1), nblk = g1 / NSP, n0 = (g1 % NSP) * BNW;
++    const int bz = get_group_id(0) * TZ;
++    const int dhw = in_d * SH * SW, csteps = in_cblock / 8;
++    __global const uint4* wp = weight16 + (size_t)nblk * csteps * 27 * NBV;
++    float acc[FM][FN][8];
++#pragma unroll
++    for (int i = 0; i < FM; ++i)
++#pragma unroll
++        for (int j = 0; j < FN; ++j)
++#pragma unroll
++            for (int e = 0; e < 8; ++e) acc[i][j][e] = 0.0f;
++    __global const ushort* wt = (__global const ushort*)wp + n0;    /* the weights, QK steps ahead */
++    uint b[QK][2][FN][8], bn[QK][2][FN][8];
++    load_w(b, wt);
++    for (int cc = 0; cc < csteps; ++cc) {
++#ifdef TC_IN2
++        const bool second = cc * (BK / 4) >= TC_IN2;
++        __global const float4* src = second ? input2 : input;
++        const int cb0 = cc * (BK / 4) - (second ? TC_IN2 : 0);
++#else
++        __global const float4* src = input;
++        const int cb0 = cc * (BK / 4);
++#endif
++        for (int i0 = 0; i0 < QT; i0 += QB) {
++            float4 ra[QB];
++#pragma unroll
++            for (int i = 0; i < QB; ++i) {
++                const int e = tid + (i0 + i) * NT;
++                const int q = e / HV, v = e - q * HV;
++                const int hz = v / (HX * HY), r = v - hz * (HX * HY), hy = r / HX, hx = r - hy * HX;
++                const int iz = bz - 1 + hz, iy = hy - 1, ix = hx - 1;
++                const bool ok = e < NQ && iz >= 0 && iz < in_d && iy >= 0 && iy < SH && ix >= 0 && ix < SW;
++                const int o = ok ? (cb0 + q) * dhw + (iz * SH + iy) * SW + ix : 0;
++                const float4 f = src[o];
++                ra[i] = ok ? f : (float4)(0.0f);
++            }
++#pragma unroll
++            for (int i = 0; i < QB; ++i) {
++                const int e = tid + (i0 + i) * NT;
++                const int q = e / HV, v = e - q * HV;
++                if (e < NQ) vstore_half4_rte(ra[i], 0, (__local half*)(As + v * LDA + q * 4));
++            }
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++        int kz = 0, ky = 0, kx = 0;
++        for (int k = 0; k < 27; k += QK) {
++            wt += QK * BK * BN;
++            /* (the next chunk's first tile follows this one's last) */
++            if (cc < csteps - 1 || k + QK < 27) load_w(bn, wt);
++#pragma unroll
++            for (int q = 0; q < QK; ++q) {
++                const int koff = (kz * HY + ky) * HX + kx;
++#pragma unroll
++                for (int kk = 0; kk < 2; ++kk)
++#pragma unroll
++                    for (int i = 0; i < FM; ++i) {
++                        uint a[8];
++                        wmma_lda(a, lds_addr(As + (koff + (wm * FM + i) * 16) * LDA + kk * 16), LDA);
++#pragma unroll
++                        for (int j = 0; j < FN; ++j) wmma_mma(acc[i][j], a, b[q][kk][j]);
++                    }
++                if (++kx == 3) { kx = 0; if (++ky == 3) { ky = 0; ++kz; } }
++            }
++#pragma unroll
++            for (int q = 0; q < QK; ++q)
++#pragma unroll
++                for (int kk = 0; kk < 2; ++kk)
++#pragma unroll
++                    for (int j = 0; j < FN; ++j)
++#pragma unroll
++                        for (int e = 0; e < 8; ++e) b[q][kk][j][e] = bn[q][kk][j][e];
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++    }
++#pragma unroll
++    for (int i = 0; i < FM; ++i)
++#pragma unroll
++        for (int j = 0; j < FN; ++j) wmma_stc(lds_addr(Cs + ((wm * FM + i) * 16) * LDC + j * 16), acc[i][j], LDC);
++    barrier(CLK_LOCAL_MEM_FENCE);
++    for (int e = tid; e < SW * SH * TZ * (BNW / 4); e += NT) {
++        const int oq = e / (SW * SH * TZ), v = e - oq * (SW * SH * TZ);
++        const int z = v / (SW * SH), r = v - z * (SW * SH), y = r / SW, x = r - y * SW;
++        if (bz + z < out_d) {
++            /* (padded position (z+1, y+1, x+1) relative to the first output) */
++            const int ocb = nblk * (BN / 4) + n0 / 4 + oq;
++            output[(size_t)ocb * dhw + ((bz + z) * SH + y) * SW + x] =
++                vload4(0, Cs + ((z * HY + y) * HX + x) * LDC + oq * 4) + bias[ocb];
++        }
++    }
++}
++
++#else /* bricks */
++#ifndef TY
++#define TY 4
++#endif
++#ifndef TZ
++#define TZ 2
++#endif
++#ifndef BN
++#define BN 64
++#endif
++#define BK 32
++#define BM (16 * TY * TZ)
++#ifndef NWM
++#define NWM 4
++#endif
++#ifndef NWN
++#define NWN 2
++#endif
++#define NT (32 * NWM * NWN)
++#define FM (TY * TZ / NWM)
++#define FN (BN / 16 / NWN)
++#ifndef SX
++#define SX 1
++#define SY 1
++#define SZ 1
++#endif
++#define HX (15 * SX + 3)
++#define HY ((TY - 1) * SY + 3)
++#define HZ ((TZ - 1) * SZ + 3)
++#define HV (HX * HY * HZ)
++#define LDC (BN + 4)
++#define NQ (HV * BK / 4)
++#define QT ((NQ + NT - 1) / NT)
++#define NBV (BK * BN / 8)
++#define LDA (BK + 8)
++/* input quads in flight per thread */
++#define QB 4
++#define A_TILE (HV * LDA)
++#define SMEM_AB (A_TILE * 2)
++#define SMEM_C (BM * LDC * 4)
++#define SMEM (SMEM_AB > SMEM_C ? SMEM_AB : SMEM_C)
++
++
++__kernel __attribute__((reqd_work_group_size(NT, 1, 1)))
++void conv_3d_buf_tc_halo(__global const float4* restrict input, __global const uint4* restrict weight16,
++                    __global const float4* restrict bias, __global float4* restrict output,
++                    __private const int in_cblock, __private const int in_d, __private const int in_h,
++                    __private const int in_w, __private const int out_d, __private const int out_h,
++                    __private const int out_w, __private const int kd, __private const int kh, __private const int kw,
++                    __private const int sd, __private const int sh, __private const int sw,
++                    __private const int pd, __private const int ph, __private const int pw
++#ifdef TC_IN2
++                    , __global const float4* restrict input2
++#endif
++                    ) {
++    __local uint4 smem4[(SMEM + 15) / 16] __attribute__((aligned(64)));
++    __local ushort* As = (__local ushort*)smem4;
++    __local float* Cs  = (__local float*)smem4;
++    const int tid = get_local_id(0), warp = tid >> 5, wm = warp % NWM, wn = warp / NWM;
++    const int nblk = get_group_id(1);
++    const int nx = (out_w + 15) / 16, ny = (out_h + TY - 1) / TY;
++    const int g = get_group_id(0);
++    const int bx = (g % nx) * 16, by = ((g / nx) % ny) * TY, bz = (g / (nx * ny)) * TZ;
++    const int in_dhw = in_d * in_h * in_w, out_dhw = out_d * out_h * out_w;
++    const int kvol = 27, csteps = (in_cblock * 4 + BK - 1) / BK;
++    __global const uint4* wp = weight16 + (size_t)nblk * csteps * kvol * NBV;
++
++    float acc[FM][FN][8];
++#pragma unroll
++    for (int i = 0; i < FM; ++i)
++#pragma unroll
++        for (int j = 0; j < FN; ++j)
++#pragma unroll
++            for (int e = 0; e < 8; ++e) acc[i][j][e] = 0.0f;
++    
++    for (int cc = 0; cc < csteps; ++cc) {
++        /* tile + halo of 32 channels: fp32 -> fp16 local */
++        {
++#ifdef TC_IN2
++            /* channels split over two buffers, see conv_3d_tc_buf.cl */
++            const bool second = cc * (BK / 4) >= TC_IN2;
++            __global const float4* src = second ? input2 : input;
++            const int cb0 = cc * (BK / 4) - (second ? TC_IN2 : 0);
++#else
++            __global const float4* src = input;
++            const int cb0 = cc * (BK / 4);
++#endif
++            for (int i0 = 0; i0 < QT; i0 += QB) {
++            float4 ra[QB];
++#pragma unroll
++            for (int i = 0; i < QB; ++i) {
++                const int e = tid + (i0 + i) * NT;
++                const int q = e / HV, v = e - q * HV;
++                const int hz = v / (HX * HY), r = v - hz * (HX * HY), hy = r / HX, hx = r - hy * HX;
++                const int iz = bz * SZ - pd + hz, iy = by * SY - ph + hy, ix = bx * SX - pw + hx;
++                const bool ok = e < NQ && iz >= 0 && iz < in_d && iy >= 0 && iy < in_h && ix >= 0 && ix < in_w;
++                /* always a valid address: a guarded load is split into scalars */
++                const int o = ok ? (cb0 + q) * in_dhw + (iz * in_h + iy) * in_w + ix : 0;
++                const float4 f = src[o];
++                ra[i] = ok ? f : (float4)(0.0f);
++            }
++#pragma unroll
++            for (int i = 0; i < QB; ++i) {
++                const int e = tid + (i0 + i) * NT;
++                const int q = e / HV, v = e - q * HV;
++                if (e < NQ) vstore_half4_rte(ra[i], 0, (__local half*)(As + v * LDA + q * 4));
++            }
++            }
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++        /* weights straight from global memory into fragments, one step ahead;
++         * the tile is read-only here, so the steps need no barrier */
++        __global const ushort* wt = (__global const ushort*)(wp + (size_t)cc * 27 * NBV);
++        uint b[2][FN][8];
++#pragma unroll
++        for (int kk = 0; kk < 2; ++kk)
++#pragma unroll
++            for (int j = 0; j < FN; ++j) wmma_ldbg(b[kk][j], wt + kk * 16 * BN + (wn * FN + j) * 16, BN);
++        int kz = 0, ky = 0, kx = 0;
++        for (int k = 0; k < 27; ++k) {
++            const int aoff = ((kz * HY + ky) * HX + kx) * LDA;
++            uint bn[2][FN][8];
++            wt += BK * BN;
++            if (k < 26) {
++#pragma unroll
++                for (int kk = 0; kk < 2; ++kk)
++#pragma unroll
++                    for (int j = 0; j < FN; ++j) wmma_ldbg(bn[kk][j], wt + kk * 16 * BN + (wn * FN + j) * 16, BN);
++
++            }
++#pragma unroll
++            for (int kk = 0; kk < 2; ++kk) {
++                uint a[FM][8];
++#pragma unroll
++                for (int i = 0; i < FM; ++i) {
++                    const int f = wm * FM + i;
++                    wmma_lda(a[i], lds_addr(As + aoff + ((f / TY) * SZ * HY + (f % TY) * SY) * HX * LDA + kk * 16), SX * LDA);
++                }
++#pragma unroll
++                for (int j = 0; j < FN; ++j)
++#pragma unroll
++                    for (int i = 0; i < FM; ++i) wmma_mma(acc[i][j], a[i], b[kk][j]);
++            }
++#pragma unroll
++            for (int kk = 0; kk < 2; ++kk)
++#pragma unroll
++                for (int j = 0; j < FN; ++j)
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) b[kk][j][e] = bn[kk][j][e];
++            if (++kx == 3) { kx = 0; if (++ky == 3) { ky = 0; ++kz; } }
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++    }
++    /* accumulators -> local memory -> coalesced NC4DHW4 stores */
++#pragma unroll
++    for (int i = 0; i < FM; ++i)
++#pragma unroll
++        for (int j = 0; j < FN; ++j) {
++            wmma_stc(lds_addr(Cs + ((wm * FM + i) * 16) * LDC + (wn * FN + j) * 16), acc[i][j], LDC);
++        }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    for (int e = tid; e < BM * (BN / 4); e += NT) {
++        const int v = e % BM, oq = e / BM;
++        const int ox = bx + (v & 15), oy = by + (v >> 4) % TY, oz = bz + (v >> 4) / TY;
++        if (ox < out_w && oy < out_h && oz < out_d) {
++            const int ocb = nblk * (BN / 4) + oq;
++            output[(size_t)ocb * out_dhw + (oz * out_h + oy) * out_w + ox] = vload4(0, Cs + v * LDC + oq * 4) + bias[ocb];
++        }
++    }
++}
++
++#endif
++
++#endif /* MNN_NV_SM */
+diff --git a/source/backend/opencl/execution/cl/conv_3d_tc_halo_buf_mnn_cl.cpp b/source/backend/opencl/execution/cl/conv_3d_tc_halo_buf_mnn_cl.cpp
+new file mode 100644
+index 0000000..70bbd72
+--- /dev/null
++++ b/source/backend/opencl/execution/cl/conv_3d_tc_halo_buf_mnn_cl.cpp
+@@ -0,0 +1,387 @@
++#include "opencl_source_map.hpp" 
++namespace MNN { 
++#ifndef MNN_OPENCL_BUFFER_CLOSED
++const char* conv_3d_tc_halo_buf = 
++"/*\n"
++"*Tensor-core Conv3D for 3x3x3 kernels,by output bricks with a shared input\n"
++"*halo (NVIDIA sm_70+,inline PTX WMMA; see conv_3d_tc_buf.cl\n"
++"*for the general kernel,whose arguments and weight packing this one takes).\n"
++" *\n"
++"*The general kernel gathers a BM x BK input tile for every kernel position,\n"
++"*27 per channel chunk,although neighboring positions read mostly the same\n"
++"*voxels; that gather,not the tensor cores,limits it. Here a work-group\n"
++"*computes a brick of TZ x TY x 16 output voxels and keeps the brick plus its\n"
++"*one-voxel halo,(TZ+2) x (TY+2) x 18,of 32 channels in local memory: one\n"
++"*gather per channel chunk. A 16-voxel run along x is a WMMA A fragment at any\n"
++"*offset,so kernel position (kz,ky,kx) is only another start address.\n"
++" *\n"
++" *-The tile is read-only while the 27 positions run,so they need no barrier.\n"
++" *-Weights go from global memory into WMMA fragments (wmma.load ... global),\n"
++"*one position ahead.\n"
++" *-Rows are LDA=40 half floats apart,not 32,against local bank conflicts.\n"
++" *-Input quads load from an always valid address and are zeroed after:\n"
++"*a guarded load would be split into four scalar ones.\n"
++" *\n"
++"*The products are accumulated in the order of the general kernel: same bits.\n"
++"*The host requires Cin % 32 == 0,Cout % BN == 0,kernel 3x3x3. Strides\n"
++"*(SZ,SY,SX) widen the tile; a fragment's rows are then SX tile rows apart.\n"
++" *\n"
++"*TC_SLAB (with SH,SW,the output's height and width,and stride 1) is the\n"
++"*form for the deepest layers,of a few hundred voxels,where rows are shorter\n"
++"*than 16 and the general kernel's few work-groups spend their time waiting for\n"
++"*one barrier per step. The tile is a slab of TZ slices padded by one voxel on\n"
++"*all sides. Any 16 consecutive positions of the padded slab form an A\n"
++"*fragment,at every kernel offset; the outputs at padding positions are\n"
++"*computed and dropped. NSP work-groups share a weight block of BN columns,for\n"
++"*more parallelism,and QK weight steps are in flight.\n"
++"*Global size (ceil(D/TZ)*NT,Cout/BN*NSP).\n"
++" *\n"
++"*Global size (ceil(W/16)*ceil(H/TY)*ceil(D/TZ)*NT,Cout/BN),local (NT,1).\n"
++" */\n"
++"#ifdef MNN_NV_SM\n"
++"static inline uint lds_addr(__local const void* p) { return (uint)(size_t)p; }\n"
++"static inline void wmma_lda(uint* a,uint addr,int ldm) {\n"
++" asm volatile(\"wmma.load.a.sync.aligned.row.m16n16k16.shared.f16 {%0,%1,%2,%3,%4,%5,%6,%7},[%8],%9;\"\n"
++" : \"=r\"(a[0]),\"=r\"(a[1]),\"=r\"(a[2]),\"=r\"(a[3]),\"=r\"(a[4]),\"=r\"(a[5]),\"=r\"(a[6]),\"=r\"(a[7])\n"
++" : \"r\"(addr),\"r\"(ldm));\n"
++"}\n"
++"static inline void wmma_ldbg(uint* b,__global const void* p,int ldm) {\n"
++" asm volatile(\"wmma.load.b.sync.aligned.row.m16n16k16.global.f16 {%0,%1,%2,%3,%4,%5,%6,%7},[%8],%9;\"\n"
++" : \"=r\"(b[0]),\"=r\"(b[1]),\"=r\"(b[2]),\"=r\"(b[3]),\"=r\"(b[4]),\"=r\"(b[5]),\"=r\"(b[6]),\"=r\"(b[7])\n"
++" : \"l\"(p),\"r\"(ldm));\n"
++"}\n"
++"static inline void wmma_mma(float* c,const uint* a,const uint* b) {\n"
++" asm volatile(\"wmma.mma.sync.aligned.row.row.m16n16k16.f32.f32 \"\n"
++" \"{%0,%1,%2,%3,%4,%5,%6,%7},{%8,%9,%10,%11,%12,%13,%14,%15},\"\n"
++" \"{%16,%17,%18,%19,%20,%21,%22,%23},{%0,%1,%2,%3,%4,%5,%6,%7};\"\n"
++" : \"+f\"(c[0]),\"+f\"(c[1]),\"+f\"(c[2]),\"+f\"(c[3]),\"+f\"(c[4]),\"+f\"(c[5]),\"+f\"(c[6]),\"+f\"(c[7])\n"
++" : \"r\"(a[0]),\"r\"(a[1]),\"r\"(a[2]),\"r\"(a[3]),\"r\"(a[4]),\"r\"(a[5]),\"r\"(a[6]),\"r\"(a[7]),\n"
++" \"r\"(b[0]),\"r\"(b[1]),\"r\"(b[2]),\"r\"(b[3]),\"r\"(b[4]),\"r\"(b[5]),\"r\"(b[6]),\"r\"(b[7]));\n"
++"}\n"
++"static inline void wmma_stc(uint addr,const float* c,int ldm) {\n"
++" asm volatile(\"wmma.store.d.sync.aligned.row.m16n16k16.shared.f32 [%0],{%1,%2,%3,%4,%5,%6,%7,%8},%9;\"\n"
++" :: \"r\"(addr),\"f\"(c[0]),\"f\"(c[1]),\"f\"(c[2]),\"f\"(c[3]),\"f\"(c[4]),\"f\"(c[5]),\"f\"(c[6]),\"f\"(c[7]),\n"
++" \"r\"(ldm) : \"memory\");\n"
++"}\n"
++"#ifdef TC_SLAB\n"
++"#ifndef BN\n"
++"#define BN 64\n"
++"#endif\n"
++"#define BK 32\n"
++"#ifndef NSP\n"
++"#define NSP 2 /* work-groups per weight block of BN columns */\n"
++"#endif\n"
++"#define BNW (BN/NSP)\n"
++"#ifndef FM\n"
++"#define FM 3\n"
++"#endif\n"
++"#ifndef QK\n"
++"#define QK 1\n"
++"#endif\n"
++"#define FN (BNW/16)\n"
++"#define HX (SW+2)\n"
++"#define HY (SH+2)\n"
++"#define HZ (TZ+2)\n"
++"#define HV (HX*HY*HZ)\n"
++"#define SPAN (((TZ-1)*HY+SH-1)*HX+SW)\n"
++"#define NWM ((SPAN+16*FM-1)/(16*FM))\n"
++"#define NT (32*NWM)\n"
++"#define BM (16*FM*NWM)\n"
++"#ifndef LDA\n"
++"#define LDA (BK+8)\n"
++"#endif\n"
++"#define LDC (BNW+4)\n"
++"#define ROWS (BM+2*(HX*HY+HX+1))\n"
++"#define NQ (HV*BK/4)\n"
++"#define QT ((NQ+NT-1)/NT)\n"
++"#define QB 4\n"
++"#define NBV (BK*BN/8)\n"
++"#define SMEM_A (ROWS*LDA*2)\n"
++"#define SMEM_C (BM*LDC*4)\n"
++"#define SMEM (SMEM_A>SMEM_C ? SMEM_A : SMEM_C)\n"
++"/* the weights of QK kernel positions,from global memory into B fragments */\n"
++"static inline void load_w(uint b[QK][2][FN][8],__global const ushort* wt) {\n"
++"#pragma unroll\n"
++" for (int q=0; q<QK; ++q)\n"
++"#pragma unroll\n"
++" for (int kk=0; kk<2; ++kk)\n"
++"#pragma unroll\n"
++" for (int j=0; j<FN; ++j) wmma_ldbg(b[q][kk][j],wt+(q*32+kk*16)*BN+j*16,BN);\n"
++"}\n"
++"__kernel __attribute__((reqd_work_group_size(NT,1,1)))\n"
++"void conv_3d_buf_tc_slab(__global const float4* restrict input,__global const uint4* restrict weight16,\n"
++" __global const float4* restrict bias,__global float4* restrict output,\n"
++" __private const int in_cblock,__private const int in_d,__private const int in_h,\n"
++" __private const int in_w,__private const int out_d,__private const int out_h,\n"
++" __private const int out_w,__private const int kd,__private const int kh,__private const int kw,\n"
++" __private const int sd,__private const int sh,__private const int sw,\n"
++" __private const int pd,__private const int ph,__private const int pw\n"
++"#ifdef TC_IN2\n"
++" ,__global const float4* restrict input2\n"
++"#endif\n"
++" ) {\n"
++" __local uint4 smem4[(SMEM+15)/16] __attribute__((aligned(64)));\n"
++" __local ushort* As=(__local ushort*)smem4;\n"
++" __local float* Cs=(__local float*)smem4;\n"
++" const int tid=get_local_id(0),wm=tid >> 5;\n"
++" const int g1=get_group_id(1),nblk=g1/NSP,n0=(g1 % NSP)*BNW;\n"
++" const int bz=get_group_id(0)*TZ;\n"
++" const int dhw=in_d*SH*SW,csteps=in_cblock/8;\n"
++" __global const uint4* wp=weight16+(size_t)nblk*csteps*27*NBV;\n"
++" float acc[FM][FN][8];\n"
++"#pragma unroll\n"
++" for (int i=0; i<FM; ++i)\n"
++"#pragma unroll\n"
++" for (int j=0; j<FN; ++j)\n"
++"#pragma unroll\n"
++" for (int e=0; e<8; ++e) acc[i][j][e]=0.0f;\n"
++" __global const ushort* wt=(__global const ushort*)wp+n0; /* the weights,QK steps ahead */\n"
++" uint b[QK][2][FN][8],bn[QK][2][FN][8];\n"
++" load_w(b,wt);\n"
++" for (int cc=0; cc<csteps; ++cc) {\n"
++"#ifdef TC_IN2\n"
++" const bool second=cc*(BK/4) >= TC_IN2;\n"
++" __global const float4* src=second ? input2 : input;\n"
++" const int cb0=cc*(BK/4)-(second ? TC_IN2 : 0);\n"
++"#else\n"
++" __global const float4* src=input;\n"
++" const int cb0=cc*(BK/4);\n"
++"#endif\n"
++" for (int i0=0; i0<QT; i0 += QB) {\n"
++" float4 ra[QB];\n"
++"#pragma unroll\n"
++" for (int i=0; i<QB; ++i) {\n"
++" const int e=tid+(i0+i)*NT;\n"
++" const int q=e/HV,v=e-q*HV;\n"
++" const int hz=v/(HX*HY),r=v-hz*(HX*HY),hy=r/HX,hx=r-hy*HX;\n"
++" const int iz=bz-1+hz,iy=hy-1,ix=hx-1;\n"
++" const bool ok=e<NQ && iz >= 0 && iz<in_d && iy >= 0 && iy<SH && ix >= 0 && ix<SW;\n"
++" const int o=ok ? (cb0+q)*dhw+(iz*SH+iy)*SW+ix : 0;\n"
++" const float4 f=src[o];\n"
++" ra[i]=ok ? f : (float4)(0.0f);\n"
++" }\n"
++"#pragma unroll\n"
++" for (int i=0; i<QB; ++i) {\n"
++" const int e=tid+(i0+i)*NT;\n"
++" const int q=e/HV,v=e-q*HV;\n"
++" if (e<NQ) vstore_half4_rte(ra[i],0,(__local half*)(As+v*LDA+q*4));\n"
++" }\n"
++" }\n"
++" barrier(CLK_LOCAL_MEM_FENCE);\n"
++" int kz=0,ky=0,kx=0;\n"
++" for (int k=0; k<27; k += QK) {\n"
++" wt += QK*BK*BN;\n"
++" /* (the next chunk's first tile follows this one's last) */\n"
++" if (cc<csteps-1 || k+QK<27) load_w(bn,wt);\n"
++"#pragma unroll\n"
++" for (int q=0; q<QK; ++q) {\n"
++" const int koff=(kz*HY+ky)*HX+kx;\n"
++"#pragma unroll\n"
++" for (int kk=0; kk<2; ++kk)\n"
++"#pragma unroll\n"
++" for (int i=0; i<FM; ++i) {\n"
++" uint a[8];\n"
++" wmma_lda(a,lds_addr(As+(koff+(wm*FM+i)*16)*LDA+kk*16),LDA);\n"
++"#pragma unroll\n"
++" for (int j=0; j<FN; ++j) wmma_mma(acc[i][j],a,b[q][kk][j]);\n"
++" }\n"
++" if (++kx == 3) { kx=0; if (++ky == 3) { ky=0; ++kz; } }\n"
++" }\n"
++"#pragma unroll\n"
++" for (int q=0; q<QK; ++q)\n"
++"#pragma unroll\n"
++" for (int kk=0; kk<2; ++kk)\n"
++"#pragma unroll\n"
++" for (int j=0; j<FN; ++j)\n"
++"#pragma unroll\n"
++" for (int e=0; e<8; ++e) b[q][kk][j][e]=bn[q][kk][j][e];\n"
++" }\n"
++" barrier(CLK_LOCAL_MEM_FENCE);\n"
++" }\n"
++"#pragma unroll\n"
++" for (int i=0; i<FM; ++i)\n"
++"#pragma unroll\n"
++" for (int j=0; j<FN; ++j) wmma_stc(lds_addr(Cs+((wm*FM+i)*16)*LDC+j*16),acc[i][j],LDC);\n"
++" barrier(CLK_LOCAL_MEM_FENCE);\n"
++" for (int e=tid; e<SW*SH*TZ*(BNW/4); e += NT) {\n"
++" const int oq=e/(SW*SH*TZ),v=e-oq*(SW*SH*TZ);\n"
++" const int z=v/(SW*SH),r=v-z*(SW*SH),y=r/SW,x=r-y*SW;\n"
++" if (bz+z<out_d) {\n"
++" /* (padded position (z+1,y+1,x+1) relative to the first output) */\n"
++" const int ocb=nblk*(BN/4)+n0/4+oq;\n"
++" output[(size_t)ocb*dhw+((bz+z)*SH+y)*SW+x] =\n"
++" vload4(0,Cs+((z*HY+y)*HX+x)*LDC+oq*4)+bias[ocb];\n"
++" }\n"
++" }\n"
++"}\n"
++"#else /* bricks */\n"
++"#ifndef TY\n"
++"#define TY 4\n"
++"#endif\n"
++"#ifndef TZ\n"
++"#define TZ 2\n"
++"#endif\n"
++"#ifndef BN\n"
++"#define BN 64\n"
++"#endif\n"
++"#define BK 32\n"
++"#define BM (16*TY*TZ)\n"
++"#ifndef NWM\n"
++"#define NWM 4\n"
++"#endif\n"
++"#ifndef NWN\n"
++"#define NWN 2\n"
++"#endif\n"
++"#define NT (32*NWM*NWN)\n"
++"#define FM (TY*TZ/NWM)\n"
++"#define FN (BN/16/NWN)\n"
++"#ifndef SX\n"
++"#define SX 1\n"
++"#define SY 1\n"
++"#define SZ 1\n"
++"#endif\n"
++"#define HX (15*SX+3)\n"
++"#define HY ((TY-1)*SY+3)\n"
++"#define HZ ((TZ-1)*SZ+3)\n"
++"#define HV (HX*HY*HZ)\n"
++"#define LDC (BN+4)\n"
++"#define NQ (HV*BK/4)\n"
++"#define QT ((NQ+NT-1)/NT)\n"
++"#define NBV (BK*BN/8)\n"
++"#define LDA (BK+8)\n"
++"/* input quads in flight per thread */\n"
++"#define QB 4\n"
++"#define A_TILE (HV*LDA)\n"
++"#define SMEM_AB (A_TILE*2)\n"
++"#define SMEM_C (BM*LDC*4)\n"
++"#define SMEM (SMEM_AB>SMEM_C ? SMEM_AB : SMEM_C)\n"
++"__kernel __attribute__((reqd_work_group_size(NT,1,1)))\n"
++"void conv_3d_buf_tc_halo(__global const float4* restrict input,__global const uint4* restrict weight16,\n"
++" __global const float4* restrict bias,__global float4* restrict output,\n"
++" __private const int in_cblock,__private const int in_d,__private const int in_h,\n"
++" __private const int in_w,__private const int out_d,__private const int out_h,\n"
++" __private const int out_w,__private const int kd,__private const int kh,__private const int kw,\n"
++" __private const int sd,__private const int sh,__private const int sw,\n"
++" __private const int pd,__private const int ph,__private const int pw\n"
++"#ifdef TC_IN2\n"
++" ,__global const float4* restrict input2\n"
++"#endif\n"
++" ) {\n"
++" __local uint4 smem4[(SMEM+15)/16] __attribute__((aligned(64)));\n"
++" __local ushort* As=(__local ushort*)smem4;\n"
++" __local float* Cs=(__local float*)smem4;\n"
++" const int tid=get_local_id(0),warp=tid >> 5,wm=warp % NWM,wn=warp/NWM;\n"
++" const int nblk=get_group_id(1);\n"
++" const int nx=(out_w+15)/16,ny=(out_h+TY-1)/TY;\n"
++" const int g=get_group_id(0);\n"
++" const int bx=(g % nx)*16,by=((g/nx) % ny)*TY,bz=(g/(nx*ny))*TZ;\n"
++" const int in_dhw=in_d*in_h*in_w,out_dhw=out_d*out_h*out_w;\n"
++" const int kvol=27,csteps=(in_cblock*4+BK-1)/BK;\n"
++" __global const uint4* wp=weight16+(size_t)nblk*csteps*kvol*NBV;\n"
++" float acc[FM][FN][8];\n"
++"#pragma unroll\n"
++" for (int i=0; i<FM; ++i)\n"
++"#pragma unroll\n"
++" for (int j=0; j<FN; ++j)\n"
++"#pragma unroll\n"
++" for (int e=0; e<8; ++e) acc[i][j][e]=0.0f;\n"
++" \n"
++" for (int cc=0; cc<csteps; ++cc) {\n"
++" /* tile+halo of 32 channels: fp32 -> fp16 local */\n"
++" {\n"
++"#ifdef TC_IN2\n"
++" /* channels split over two buffers,see conv_3d_tc_buf.cl */\n"
++" const bool second=cc*(BK/4) >= TC_IN2;\n"
++" __global const float4* src=second ? input2 : input;\n"
++" const int cb0=cc*(BK/4)-(second ? TC_IN2 : 0);\n"
++"#else\n"
++" __global const float4* src=input;\n"
++" const int cb0=cc*(BK/4);\n"
++"#endif\n"
++" for (int i0=0; i0<QT; i0 += QB) {\n"
++" float4 ra[QB];\n"
++"#pragma unroll\n"
++" for (int i=0; i<QB; ++i) {\n"
++" const int e=tid+(i0+i)*NT;\n"
++" const int q=e/HV,v=e-q*HV;\n"
++" const int hz=v/(HX*HY),r=v-hz*(HX*HY),hy=r/HX,hx=r-hy*HX;\n"
++" const int iz=bz*SZ-pd+hz,iy=by*SY-ph+hy,ix=bx*SX-pw+hx;\n"
++" const bool ok=e<NQ && iz >= 0 && iz<in_d && iy >= 0 && iy<in_h && ix >= 0 && ix<in_w;\n"
++" /* always a valid address: a guarded load is split into scalars */\n"
++" const int o=ok ? (cb0+q)*in_dhw+(iz*in_h+iy)*in_w+ix : 0;\n"
++" const float4 f=src[o];\n"
++" ra[i]=ok ? f : (float4)(0.0f);\n"
++" }\n"
++"#pragma unroll\n"
++" for (int i=0; i<QB; ++i) {\n"
++" const int e=tid+(i0+i)*NT;\n"
++" const int q=e/HV,v=e-q*HV;\n"
++" if (e<NQ) vstore_half4_rte(ra[i],0,(__local half*)(As+v*LDA+q*4));\n"
++" }\n"
++" }\n"
++" }\n"
++" barrier(CLK_LOCAL_MEM_FENCE);\n"
++" /* weights straight from global memory into fragments,one step ahead;\n"
++"*the tile is read-only here,so the steps need no barrier */\n"
++" __global const ushort* wt=(__global const ushort*)(wp+(size_t)cc*27*NBV);\n"
++" uint b[2][FN][8];\n"
++"#pragma unroll\n"
++" for (int kk=0; kk<2; ++kk)\n"
++"#pragma unroll\n"
++" for (int j=0; j<FN; ++j) wmma_ldbg(b[kk][j],wt+kk*16*BN+(wn*FN+j)*16,BN);\n"
++" int kz=0,ky=0,kx=0;\n"
++" for (int k=0; k<27; ++k) {\n"
++" const int aoff=((kz*HY+ky)*HX+kx)*LDA;\n"
++" uint bn[2][FN][8];\n"
++" wt += BK*BN;\n"
++" if (k<26) {\n"
++"#pragma unroll\n"
++" for (int kk=0; kk<2; ++kk)\n"
++"#pragma unroll\n"
++" for (int j=0; j<FN; ++j) wmma_ldbg(bn[kk][j],wt+kk*16*BN+(wn*FN+j)*16,BN);\n"
++" }\n"
++"#pragma unroll\n"
++" for (int kk=0; kk<2; ++kk) {\n"
++" uint a[FM][8];\n"
++"#pragma unroll\n"
++" for (int i=0; i<FM; ++i) {\n"
++" const int f=wm*FM+i;\n"
++" wmma_lda(a[i],lds_addr(As+aoff+((f/TY)*SZ*HY+(f % TY)*SY)*HX*LDA+kk*16),SX*LDA);\n"
++" }\n"
++"#pragma unroll\n"
++" for (int j=0; j<FN; ++j)\n"
++"#pragma unroll\n"
++" for (int i=0; i<FM; ++i) wmma_mma(acc[i][j],a[i],b[kk][j]);\n"
++" }\n"
++"#pragma unroll\n"
++" for (int kk=0; kk<2; ++kk)\n"
++"#pragma unroll\n"
++" for (int j=0; j<FN; ++j)\n"
++"#pragma unroll\n"
++" for (int e=0; e<8; ++e) b[kk][j][e]=bn[kk][j][e];\n"
++" if (++kx == 3) { kx=0; if (++ky == 3) { ky=0; ++kz; } }\n"
++" }\n"
++" barrier(CLK_LOCAL_MEM_FENCE);\n"
++" }\n"
++" /* accumulators -> local memory -> coalesced NC4DHW4 stores */\n"
++"#pragma unroll\n"
++" for (int i=0; i<FM; ++i)\n"
++"#pragma unroll\n"
++" for (int j=0; j<FN; ++j) {\n"
++" wmma_stc(lds_addr(Cs+((wm*FM+i)*16)*LDC+(wn*FN+j)*16),acc[i][j],LDC);\n"
++" }\n"
++" barrier(CLK_LOCAL_MEM_FENCE);\n"
++" for (int e=tid; e<BM*(BN/4); e += NT) {\n"
++" const int v=e % BM,oq=e/BM;\n"
++" const int ox=bx+(v & 15),oy=by+(v >> 4) % TY,oz=bz+(v >> 4)/TY;\n"
++" if (ox<out_w && oy<out_h && oz<out_d) {\n"
++" const int ocb=nblk*(BN/4)+oq;\n"
++" output[(size_t)ocb*out_dhw+(oz*out_h+oy)*out_w+ox]=vload4(0,Cs+v*LDC+oq*4)+bias[ocb];\n"
++" }\n"
++" }\n"
++"}\n"
++"#endif\n"
++"#endif /* MNN_NV_SM */\n"
++;
++#endif
++}
+diff --git a/source/backend/opencl/execution/cl/instancenorm_buf.cl b/source/backend/opencl/execution/cl/instancenorm_buf.cl
+index 8fce005..b285578 100644
+--- a/source/backend/opencl/execution/cl/instancenorm_buf.cl
++++ b/source/backend/opencl/execution/cl/instancenorm_buf.cl
+@@ -11,18 +11,24 @@
+  * each float4 lane a separate channel.
+  *
+  *   instancenorm_stats     one work-group per (row, chunk): per lane, the
+- *                          chunk's count, mean and M2 (two passes over the
+- *                          chunk, which stays in cache)
+- *   instancenorm_finalize  one work-item per row: merge the chunks (Chan et
++ *                          chunk's count, mean and M2 (two passes, the second
++ *                          over the values kept in registers)
++ *   instancenorm_finalize  one work-group per row: merge the chunks (Chan et
+  *                          al.), fold gamma / beta into scale / shift
+  *   instancenorm_norm      one work-item per float4 of the output; with -DRELU
+  *                          also the (leaky) ReLU the converter fused in
+- *                          (BatchNorm.Adata = {slope})
++ *                          (BatchNorm.Adata = {slope}); with -DRESIDUAL a second
++ *                          input of the same shape is added before the ReLU
+  */
+ #ifndef SPLIT_LOCAL
+ #define SPLIT_LOCAL 256
+ #endif
+ 
++/* float4s per work-item of a chunk (the host sizes the chunks by it) */
++#ifndef PER_ITEM
++#define PER_ITEM 8
++#endif
++
+ __kernel void instancenorm_stats(__global const FLOAT4* restrict input,
+                                  __global float4* restrict stats,
+                                  __private const int area,
+@@ -37,9 +43,18 @@ __kernel void instancenorm_stats(__global const FLOAT4* restrict input,
+     __global const FLOAT4* p = input + (size_t)row * area;
+     const float n = (float)(end - begin);
+ 
++    /* the item's values stay in registers for the second pass. Past the end:
++     * an always valid address, and weight 0 */
++    float4 v[PER_ITEM];
++    float w[PER_ITEM];
+     float4 s = (float4)0;
+-    for (int i = begin + lid; i < end; i += SPLIT_LOCAL) {
+-        s += convert_float4(p[i]);
++#pragma unroll
++    for (int j = 0; j < PER_ITEM; ++j) {
++        const int i = begin + lid + j * SPLIT_LOCAL;
++        const bool ok = i < end;
++        v[j] = convert_float4(p[ok ? i : begin]);
++        w[j] = ok ? 1.0f : 0.0f;
++        s += v[j] * w[j];
+     }
+     red[lid] = s;
+     barrier(CLK_LOCAL_MEM_FENCE);
+@@ -51,9 +66,10 @@ __kernel void instancenorm_stats(__global const FLOAT4* restrict input,
+     barrier(CLK_LOCAL_MEM_FENCE);
+ 
+     float4 q = (float4)0;
+-    for (int i = begin + lid; i < end; i += SPLIT_LOCAL) {
+-        const float4 d = convert_float4(p[i]) - mean;
+-        q += d * d;
++#pragma unroll
++    for (int j = 0; j < PER_ITEM; ++j) {
++        const float4 d = v[j] - mean;
++        q += d * d * w[j];
+     }
+     red[lid] = q;
+     barrier(CLK_LOCAL_MEM_FENCE);
+@@ -69,30 +85,52 @@ __kernel void instancenorm_stats(__global const FLOAT4* restrict input,
+     }
+ }
+ 
+-__kernel void instancenorm_finalize(__global const float4* restrict stats,
+-                                    __global float4* restrict rowstat,
+-                                    __global const float4* restrict gamma,
+-                                    __global const float4* restrict beta,
+-                                    __private const int chunks,
+-                                    __private const int rows,
+-                                    __private const int batch,
+-                                    __private const float epsilon) {
+-    const int row = get_global_id(0);
+-    if (row >= rows) return;
++/* (n, mean, m2) += (nb, mb, m2b); an empty second part changes nothing */
++#define INSTANCENORM_MERGE(n, mean, m2, nb, mb, m2b)            \
++    if ((nb) > 0.0f) {                                          \
++        const float tot_    = (n) + (nb);                       \
++        const float4 delta_ = (mb) - (mean);                    \
++        (m2) += (m2b) + delta_ * delta_ * ((n) * (nb) / tot_);  \
++        (mean) += delta_ * ((nb) / tot_);                       \
++        (n) = tot_;                                             \
++    }
++
++#define FIN_LOCAL 64
++__kernel __attribute__((reqd_work_group_size(FIN_LOCAL, 1, 1)))
++void instancenorm_finalize(__global const float4* restrict stats,
++                           __global float4* restrict rowstat,
++                           __global const float4* restrict gamma,
++                           __global const float4* restrict beta,
++                           __private const int chunks,
++                           __private const int batch,
++                           __private const float epsilon) {
++    __local float ln[FIN_LOCAL];
++    __local float4 lmean[FIN_LOCAL];
++    __local float4 lm2[FIN_LOCAL];
++    const int lid = get_local_id(0);
++    const int row = get_group_id(0);
+     __global const float4* s = stats + (size_t)row * chunks * 3;
+-    float4 n = (float4)0, mean = (float4)0, m2 = (float4)0;
+-    for (int c = 0; c < chunks; ++c) {
+-        const float4 nb = s[c * 3], mb = s[c * 3 + 1], m2b = s[c * 3 + 2];
+-        const float4 tot = n + nb;
+-        const float4 delta = mb - mean;
+-        mean += delta * (nb / tot);
+-        m2 += m2b + delta * delta * (n * nb / tot);
+-        n = tot;
++    float n = 0.0f;
++    float4 mean = (float4)0, m2 = (float4)0;
++    for (int c = lid; c < chunks; c += FIN_LOCAL) {
++        const float nb = s[c * 3].x;
++        INSTANCENORM_MERGE(n, mean, m2, nb, s[c * 3 + 1], s[c * 3 + 2])
++    }
++    ln[lid] = n; lmean[lid] = mean; lm2[lid] = m2;
++    barrier(CLK_LOCAL_MEM_FENCE);
++    for (int k = FIN_LOCAL / 2; k > 0; k >>= 1) {
++        if (lid < k) {
++            const float nb = ln[lid + k];
++            INSTANCENORM_MERGE(ln[lid], lmean[lid], lm2[lid], nb, lmean[lid + k], lm2[lid + k])
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++    }
++    if (lid == 0) {
++        const int cb = row / batch;                     /* rows are [C/4][N] */
++        const float4 scale = gamma[cb] * rsqrt(lm2[0] / ln[0] + (float4)epsilon);
++        rowstat[row * 2]     = scale;
++        rowstat[row * 2 + 1] = beta[cb] - lmean[0] * scale;
+     }
+-    const int cb = row / batch;                     /* rows are [C/4][N] */
+-    const float4 scale = gamma[cb] * rsqrt(m2 / n + (float4)epsilon);
+-    rowstat[row * 2]     = scale;
+-    rowstat[row * 2 + 1] = beta[cb] - mean * scale;
+ }
+ 
+ __kernel void instancenorm_norm(__private const int global_dim0,
+@@ -101,12 +139,19 @@ __kernel void instancenorm_norm(__private const int global_dim0,
+                                 __global FLOAT4* restrict output,
+                                 __global const float4* restrict rowstat,
+                                 __private const int area,
+-                                __private const float slope) {
++                                __private const float slope
++#ifdef RESIDUAL
++                                , __global const FLOAT4* restrict residual
++#endif
++                                ) {
+     const int x   = get_global_id(0);
+     const int row = get_global_id(1);
+     if (x >= global_dim0 || row >= global_dim1) return;
+     const size_t i = (size_t)row * area + x;
+     float4 v = convert_float4(input[i]) * rowstat[row * 2] + rowstat[row * 2 + 1];
++#ifdef RESIDUAL
++    v += convert_float4(residual[i]);
++#endif
+ #ifdef RELU
+     v = select(v * slope, v, isgreater(v, (float4)0));   /* the fused (Leaky)ReLU */
+ #endif
+diff --git a/source/backend/opencl/execution/cl/instancenorm_buf_mnn_cl.cpp b/source/backend/opencl/execution/cl/instancenorm_buf_mnn_cl.cpp
+index a081cb2..ec5a98a 100644
+--- a/source/backend/opencl/execution/cl/instancenorm_buf_mnn_cl.cpp
++++ b/source/backend/opencl/execution/cl/instancenorm_buf_mnn_cl.cpp
+@@ -14,17 +14,22 @@ const char* instancenorm_buf =
+ "*each float4 lane a separate channel.\n"
+ " *\n"
+ "*instancenorm_stats one work-group per (row,chunk): per lane,the\n"
+-"*chunk's count,mean and M2 (two passes over the\n"
+-"*chunk,which stays in cache)\n"
+-"*instancenorm_finalize one work-item per row: merge the chunks (Chan et\n"
++"*chunk's count,mean and M2 (two passes,the second\n"
++"*over the values kept in registers)\n"
++"*instancenorm_finalize one work-group per row: merge the chunks (Chan et\n"
+ "*al.),fold gamma/beta into scale/shift\n"
+ "*instancenorm_norm one work-item per float4 of the output; with -DRELU\n"
+ "*also the (leaky) ReLU the converter fused in\n"
+-"*(BatchNorm.Adata={slope})\n"
++"*(BatchNorm.Adata={slope}); with -DRESIDUAL a second\n"
++"*input of the same shape is added before the ReLU\n"
+ " */\n"
+ "#ifndef SPLIT_LOCAL\n"
+ "#define SPLIT_LOCAL 256\n"
+ "#endif\n"
++"/* float4s per work-item of a chunk (the host sizes the chunks by it) */\n"
++"#ifndef PER_ITEM\n"
++"#define PER_ITEM 8\n"
++"#endif\n"
+ "__kernel void instancenorm_stats(__global const FLOAT4* restrict input,\n"
+ " __global float4* restrict stats,\n"
+ " __private const int area,\n"
+@@ -38,9 +43,18 @@ const char* instancenorm_buf =
+ " const int end=min(begin+chunk4,area);\n"
+ " __global const FLOAT4* p=input+(size_t)row*area;\n"
+ " const float n=(float)(end-begin);\n"
++" /* the item's values stay in registers for the second pass. Past the end:\n"
++"*an always valid address,and weight 0 */\n"
++" float4 v[PER_ITEM];\n"
++" float w[PER_ITEM];\n"
+ " float4 s=(float4)0;\n"
+-" for (int i=begin+lid; i<end; i += SPLIT_LOCAL) {\n"
+-" s += convert_float4(p[i]);\n"
++"#pragma unroll\n"
++" for (int j=0; j<PER_ITEM; ++j) {\n"
++" const int i=begin+lid+j*SPLIT_LOCAL;\n"
++" const bool ok=i<end;\n"
++" v[j]=convert_float4(p[ok ? i : begin]);\n"
++" w[j]=ok ? 1.0f : 0.0f;\n"
++" s += v[j]*w[j];\n"
+ " }\n"
+ " red[lid]=s;\n"
+ " barrier(CLK_LOCAL_MEM_FENCE);\n"
+@@ -51,9 +65,10 @@ const char* instancenorm_buf =
+ " const float4 mean=red[0]/n;\n"
+ " barrier(CLK_LOCAL_MEM_FENCE);\n"
+ " float4 q=(float4)0;\n"
+-" for (int i=begin+lid; i<end; i += SPLIT_LOCAL) {\n"
+-" const float4 d=convert_float4(p[i])-mean;\n"
+-" q += d*d;\n"
++"#pragma unroll\n"
++" for (int j=0; j<PER_ITEM; ++j) {\n"
++" const float4 d=v[j]-mean;\n"
++" q += d*d*w[j];\n"
+ " }\n"
+ " red[lid]=q;\n"
+ " barrier(CLK_LOCAL_MEM_FENCE);\n"
+@@ -68,30 +83,44 @@ const char* instancenorm_buf =
+ " o[2]=red[0];\n"
+ " }\n"
+ "}\n"
+-"__kernel void instancenorm_finalize(__global const float4* restrict stats,\n"
++"/* (n,mean,m2) += (nb,mb,m2b); an empty second part changes nothing */\n"
++"#define INSTANCENORM_MERGE(n, mean, m2, nb, mb, m2b) "" if ((nb) > 0.0f) { "" const float tot_ = (n) + (nb); "" const float4 delta_ = (mb) - (mean); "" (m2) += (m2b) + delta_ * delta_ * ((n) * (nb) / tot_); "" (mean) += delta_ * ((nb) / tot_); "" (n) = tot_; "" }\n"
++"#define FIN_LOCAL 64\n"
++"__kernel __attribute__((reqd_work_group_size(FIN_LOCAL,1,1)))\n"
++"void instancenorm_finalize(__global const float4* restrict stats,\n"
+ " __global float4* restrict rowstat,\n"
+ " __global const float4* restrict gamma,\n"
+ " __global const float4* restrict beta,\n"
+ " __private const int chunks,\n"
+-" __private const int rows,\n"
+ " __private const int batch,\n"
+ " __private const float epsilon) {\n"
+-" const int row=get_global_id(0);\n"
+-" if (row >= rows) return;\n"
++" __local float ln[FIN_LOCAL];\n"
++" __local float4 lmean[FIN_LOCAL];\n"
++" __local float4 lm2[FIN_LOCAL];\n"
++" const int lid=get_local_id(0);\n"
++" const int row=get_group_id(0);\n"
+ " __global const float4* s=stats+(size_t)row*chunks*3;\n"
+-" float4 n=(float4)0,mean=(float4)0,m2=(float4)0;\n"
+-" for (int c=0; c<chunks; ++c) {\n"
+-" const float4 nb=s[c*3],mb=s[c*3+1],m2b=s[c*3+2];\n"
+-" const float4 tot=n+nb;\n"
+-" const float4 delta=mb-mean;\n"
+-" mean += delta*(nb/tot);\n"
+-" m2 += m2b+delta*delta*(n*nb/tot);\n"
+-" n=tot;\n"
++" float n=0.0f;\n"
++" float4 mean=(float4)0,m2=(float4)0;\n"
++" for (int c=lid; c<chunks; c += FIN_LOCAL) {\n"
++" const float nb=s[c*3].x;\n"
++" INSTANCENORM_MERGE(n,mean,m2,nb,s[c*3+1],s[c*3+2])\n"
++" }\n"
++" ln[lid]=n; lmean[lid]=mean; lm2[lid]=m2;\n"
++" barrier(CLK_LOCAL_MEM_FENCE);\n"
++" for (int k=FIN_LOCAL/2; k>0; k >>= 1) {\n"
++" if (lid<k) {\n"
++" const float nb=ln[lid+k];\n"
++" INSTANCENORM_MERGE(ln[lid],lmean[lid],lm2[lid],nb,lmean[lid+k],lm2[lid+k])\n"
++" }\n"
++" barrier(CLK_LOCAL_MEM_FENCE);\n"
+ " }\n"
++" if (lid == 0) {\n"
+ " const int cb=row/batch; /* rows are [C/4][N] */\n"
+-" const float4 scale=gamma[cb]*rsqrt(m2/n+(float4)epsilon);\n"
++" const float4 scale=gamma[cb]*rsqrt(lm2[0]/ln[0]+(float4)epsilon);\n"
+ " rowstat[row*2]=scale;\n"
+-" rowstat[row*2+1]=beta[cb]-mean*scale;\n"
++" rowstat[row*2+1]=beta[cb]-lmean[0]*scale;\n"
++" }\n"
+ "}\n"
+ "__kernel void instancenorm_norm(__private const int global_dim0,\n"
+ " __private const int global_dim1,\n"
+@@ -99,12 +128,19 @@ const char* instancenorm_buf =
+ " __global FLOAT4* restrict output,\n"
+ " __global const float4* restrict rowstat,\n"
+ " __private const int area,\n"
+-" __private const float slope) {\n"
++" __private const float slope\n"
++"#ifdef RESIDUAL\n"
++" ,__global const FLOAT4* restrict residual\n"
++"#endif\n"
++" ) {\n"
+ " const int x=get_global_id(0);\n"
+ " const int row=get_global_id(1);\n"
+ " if (x >= global_dim0 || row >= global_dim1) return;\n"
+ " const size_t i=(size_t)row*area+x;\n"
+ " float4 v=convert_float4(input[i])*rowstat[row*2]+rowstat[row*2+1];\n"
++"#ifdef RESIDUAL\n"
++" v += convert_float4(residual[i]);\n"
++"#endif\n"
+ "#ifdef RELU\n"
+ " v=select(v*slope,v,isgreater(v,(float4)0)); /* the fused (Leaky)ReLU */\n"
+ "#endif\n"
+diff --git a/source/backend/opencl/execution/cl/opencl_source_map.hpp b/source/backend/opencl/execution/cl/opencl_source_map.hpp
+index 297dba0..ca044c4 100644
+--- a/source/backend/opencl/execution/cl/opencl_source_map.hpp
++++ b/source/backend/opencl/execution/cl/opencl_source_map.hpp
+@@ -139,8 +139,14 @@ extern const char* deconv_3d_buf;
+ extern const char* winogradTransformSource2_5_1;
+ extern const char* raster;
+ #ifndef MNN_OPENCL_BUFFER_CLOSED
++extern const char* pool3d_buf;
++#endif
++#ifndef MNN_OPENCL_BUFFER_CLOSED
+ extern const char* binary_buf;
+ #endif
++#ifndef MNN_OPENCL_BUFFER_CLOSED
++extern const char* conv_3d_tc_halo_buf;
++#endif
+ extern const char* layernorm;
+ #ifndef MNN_OPENCL_BUFFER_CLOSED
+ extern const char* gemm_buf;
+@@ -332,8 +338,14 @@ const std::map<std::string, const char*> OpenCLProgramMap =
+ #endif
+   { "winogradTransformSource2_5_1", winogradTransformSource2_5_1 },
+   { "raster", raster },
++#ifndef MNN_OPENCL_BUFFER_CLOSED
++  { "pool3d_buf", pool3d_buf },
++#endif
+ #ifndef MNN_OPENCL_BUFFER_CLOSED
+   { "binary_buf", binary_buf },
++#endif
++#ifndef MNN_OPENCL_BUFFER_CLOSED
++  { "conv_3d_tc_halo_buf", conv_3d_tc_halo_buf },
+ #endif
+   { "layernorm", layernorm },
+ #ifndef MNN_OPENCL_BUFFER_CLOSED
+@@ -398,10 +410,10 @@ const std::map<std::string, std::string> OpenCLProgramMd5Map =
+   { "depthwise_conv2d_buf", "d1c201a09afccebe794d50027acabdc1" },
+   { "range_buf", "427ab3d6f9ad0cafd08a0b08264df779" },
+   { "linear_attention_buf", "8085150a0989b4c21885422e92720fe9" },
+-  { "conv_3d_buf", "a2b1fea387ebf853c3b6f80807aebbcb" },
++  { "conv_3d_buf", "2066dd0fd6a669d19ce92a80e174e49a" },
+   { "binary_subgroup_buf", "8444f988543cd4a4d9b124442f02f999" },
+-  { "conv_3d_tc_buf", "ad8fc014f07f3cf3cb9a566bc372688c" },
+-  { "instancenorm_buf", "010c6c4a087fd4a0c10a2709807eaa08" },
++  { "conv_3d_tc_buf", "4d4f60593cdfdf1063ec9472b0215f26" },
++  { "instancenorm_buf", "8148f8515eae32b81490782b57f95273" },
+   { "winogradTransform_buf", "efa5fda527fce5820ba48b90a4707fa7" },
+   { "topkv2_buf", "df1be3cf447e7cbf9a0754dc66e7847b" },
+   { "reduction_buf", "c16506adcebf7760a1a3c96ce0d386ee" },
+@@ -450,7 +462,9 @@ const std::map<std::string, std::string> OpenCLProgramMd5Map =
+   { "deconv_3d_buf", "6decd7fa877dc27ed5b2f42ca4e4c49d" },
+   { "winogradTransformSource2_5_1", "f0ee12556faf4fe0222e2a4e64c53c5c" },
+   { "raster", "0cf8ee1f7927d0027ce0f07ad564266e" },
++  { "pool3d_buf", "13e544b652bc37fdb109f360f9c2195d" },
+   { "binary_buf", "6c5ee786c70aa485d9b49368517296e3" },
++  { "conv_3d_tc_halo_buf", "6bf96f32d4e339ef283dd16e14c8ce21" },
+   { "layernorm", "bd457b4bd4f3c57818bc17e073b09e74" },
+   { "gemm_buf", "b030b6eacaf65a54e8eabee2755f892a" },
+   { "softmax_buf", "12052d403f3fa0cdfea2559296e88e6c" },
+diff --git a/source/backend/opencl/execution/cl/pool3d_buf.cl b/source/backend/opencl/execution/cl/pool3d_buf.cl
+new file mode 100644
+index 0000000..fea69eb
+--- /dev/null
++++ b/source/backend/opencl/execution/cl/pool3d_buf.cl
+@@ -0,0 +1,27 @@
++#ifdef MNN_SUPPORT_FP16
++#pragma OPENCL EXTENSION cl_khr_fp16 : enable
++#endif
++
++/* Average Pooling3D by kernel (KD, KH, KW) == stride, no padding, on NC4HW4:
++ * global size (W, H, D * C/4) of the output */
++__kernel void pool3d_avg(__global const FLOAT4* restrict input,
++                         __global FLOAT4* restrict output,
++                         __private const int out_d,
++                         __private const int out_h,
++                         __private const int out_w,
++                         __private const int cblocks) {
++    const int x = get_global_id(0), y = get_global_id(1), zc = get_global_id(2);
++    if (x >= out_w || y >= out_h || zc >= out_d * cblocks) return;
++    const int in_h = out_h * KH, in_w = out_w * KW;
++    __global const FLOAT4* p = input + ((size_t)zc * KD * in_h + y * KH) * in_w + x * KW;
++    float4 s = (float4)0;
++#pragma unroll
++    for (int k = 0; k < KD; ++k)
++#pragma unroll
++        for (int j = 0; j < KH; ++j)
++#pragma unroll
++            for (int i = 0; i < KW; ++i) {
++                s += convert_float4(p[((size_t)k * in_h + j) * in_w + i]);
++            }
++    output[((size_t)zc * out_h + y) * out_w + x] = CONVERT_FLOAT4(s * (1.0f / (KD * KH * KW)));
++}
+diff --git a/source/backend/opencl/execution/cl/pool3d_buf_mnn_cl.cpp b/source/backend/opencl/execution/cl/pool3d_buf_mnn_cl.cpp
+new file mode 100644
+index 0000000..88727f6
+--- /dev/null
++++ b/source/backend/opencl/execution/cl/pool3d_buf_mnn_cl.cpp
+@@ -0,0 +1,33 @@
++#include "opencl_source_map.hpp" 
++namespace MNN { 
++#ifndef MNN_OPENCL_BUFFER_CLOSED
++const char* pool3d_buf = 
++"#ifdef MNN_SUPPORT_FP16\n"
++"#pragma OPENCL EXTENSION cl_khr_fp16 : enable\n"
++"#endif\n"
++"/* Average Pooling3D by kernel (KD,KH,KW) == stride,no padding,on NC4HW4:\n"
++"*global size (W,H,D*C/4) of the output */\n"
++"__kernel void pool3d_avg(__global const FLOAT4* restrict input,\n"
++" __global FLOAT4* restrict output,\n"
++" __private const int out_d,\n"
++" __private const int out_h,\n"
++" __private const int out_w,\n"
++" __private const int cblocks) {\n"
++" const int x=get_global_id(0),y=get_global_id(1),zc=get_global_id(2);\n"
++" if (x >= out_w || y >= out_h || zc >= out_d*cblocks) return;\n"
++" const int in_h=out_h*KH,in_w=out_w*KW;\n"
++" __global const FLOAT4* p=input+((size_t)zc*KD*in_h+y*KH)*in_w+x*KW;\n"
++" float4 s=(float4)0;\n"
++"#pragma unroll\n"
++" for (int k=0; k<KD; ++k)\n"
++"#pragma unroll\n"
++" for (int j=0; j<KH; ++j)\n"
++"#pragma unroll\n"
++" for (int i=0; i<KW; ++i) {\n"
++" s += convert_float4(p[((size_t)k*in_h+j)*in_w+i]);\n"
++" }\n"
++" output[((size_t)zc*out_h+y)*out_w+x]=CONVERT_FLOAT4(s*(1.0f/(KD*KH*KW)));\n"
++"}\n"
++;
++#endif
++}
+diff --git a/source/core/Interpreter.cpp b/source/core/Interpreter.cpp
+index b5d6a68..ed88bc8 100644
+--- a/source/core/Interpreter.cpp
++++ b/source/core/Interpreter.cpp
+@@ -113,6 +113,16 @@ Interpreter* Interpreter::createFromBuffer(const void* buffer, size_t size) {
+     return createFromBufferInternal(net, true);
+ }
+ 
++Interpreter* Interpreter::createFromOwnedBuffer(void* buffer, size_t size) {
++    if (nullptr == buffer || 0 == size) {
++        MNN_PRINT("Buffer is null for create interpreter\n");
++        return nullptr;
++    }
++    auto net = new Content;
++    net->buffer.set((uint8_t*)buffer, (int)size);
++    return createFromBufferInternal(net, true);
++}
++
+ Interpreter* Interpreter::createFromBufferInternal(Content* net, bool enforceAuth) {
+     if (nullptr == net) {
+         MNN_PRINT("Buffer is null for create interpreter\n");
+@@ -120,6 +130,7 @@ Interpreter* Interpreter::createFromBufferInternal(Content* net, bool enforceAut
+     }
+     auto valid = OpCommonUtils::checkNet(net->buffer.get(), net->buffer.size());
+     if (!valid) {
++        delete net;
+         return nullptr;
+     }
+     net->net = GetNet(net->buffer.get());
+diff --git a/source/geometry/GeometryPooling3D.cpp b/source/geometry/GeometryPooling3D.cpp
+index 8d47482..fd08de6 100644
+--- a/source/geometry/GeometryPooling3D.cpp
++++ b/source/geometry/GeometryPooling3D.cpp
+@@ -15,9 +15,39 @@ namespace MNN {
+ 
+ class GeometryPooling3D : public GeometryComputer {
+ public:
++    /* Average pooling by kernel == stride without padding (the skip connections of a residual
++     * U-Net) on a runtime with native 3D kernels (STATUS_NATIVE_CONV3D: OpenCL in buffer
++     * memory): Pool3DBufExecution instead of two layout copies and two 2D poolings */
++    static bool native(const Op* op, const std::vector<Tensor*>& inputs, const Context& context) {
++        auto p = op->main_as_Pool3D();
++        if (!context.mNativeConv3D || p->isGlobal() || p->type() != PoolType_AVEPOOL || inputs[0]->dimensions() != 5 ||
++            inputs[0]->length(0) != 1 || !p->kernels() || !p->strides() || !p->pads() ||
++            TensorUtils::getDescribe(inputs[0])->dimensionFormat != MNN_DATA_FORMAT_NC4HW4) {
++            return false;
++        }
++        for (int i = 0; i < 3; ++i) {
++            const int k = p->kernels()->Get(i);
++            if (k <= 0 || p->strides()->Get(i) != k || p->pads()->Get(i) != 0 || inputs[0]->length(i + 2) % k != 0) {
++                return false;
++            }
++        }
++        return true;
++    }
++    virtual bool onRecompute(const Op* op, const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
++                             Context& context, CommandBuffer& res) const override {
++        if (!native(op, inputs, context)) {
++            return false;
++        }
++        auto origin = GeometryComputer::search(op->type(), Runtime::Compiler_Origin);
++        return origin->onRecompute(op, inputs, outputs, context, res);
++    }
+     virtual bool onCompute(const Op* op, const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs, Context& context, CommandBuffer& res) const override {
+         MNN_ASSERT(1 == inputs.size());
+         MNN_ASSERT(1 == outputs.size());
++        if (native(op, inputs, context)) {
++            auto origin = GeometryComputer::search(op->type(), Runtime::Compiler_Origin);
++            return origin->onCompute(op, inputs, outputs, context, res);
++        }
+         auto input = inputs[0];
+         auto output = outputs[0];
+         auto isGlobal = op->main_as_Pool3D()->isGlobal();
+diff --git a/source/shape/ShapeConvolution3D.cpp b/source/shape/ShapeConvolution3D.cpp
+index 846a7e8..fd5acc9 100644
+--- a/source/shape/ShapeConvolution3D.cpp
++++ b/source/shape/ShapeConvolution3D.cpp
+@@ -15,7 +15,8 @@ class Convolution3DSizeComputer : public SizeComputer {
+ public:
+     virtual bool onComputeSize(const MNN::Op* op, const std::vector<Tensor*>& inputs,
+                                const std::vector<Tensor*>& outputs) const override {
+-        MNN_ASSERT(1 == inputs.size());
++        // (a second input: channels appended to the first, OpenCL only)
++        MNN_ASSERT(1 == inputs.size() || 2 == inputs.size());
+         MNN_ASSERT(1 == outputs.size());
+         
+         auto layer        = op->main_as_Convolution3D()->common();

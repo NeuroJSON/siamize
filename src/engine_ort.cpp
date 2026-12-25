@@ -575,8 +575,10 @@ void OrtEngine::run_tile(const float* tile, float* logits) {
 
 }  // anonymous namespace
 
-void prefetch_model(const std::string& model_path) {
+void prefetch_model(const std::string& model_path, const std::string& device, bool mnn_buffer) {
     (void)model_path;
+    (void)device;
+    (void)mnn_buffer;
 }
 
 std::unique_ptr<Engine>

@@ -251,7 +251,7 @@ set(SIAMIZE_SOURCES
 if(SIAMIZE_BACKEND STREQUAL "ort")
     list(APPEND SIAMIZE_SOURCES src/engine_ort.cpp)
 elseif(SIAMIZE_BACKEND STREQUAL "mnn")
-    list(APPEND SIAMIZE_SOURCES src/engine_mnn.cpp)
+    list(APPEND SIAMIZE_SOURCES src/engine_mnn.cpp src/mnn_graph.cpp)
 endif()
 
 add_executable(siamize ${SIAMIZE_SOURCES})
@@ -383,6 +383,25 @@ elseif(SIAMIZE_BACKEND STREQUAL "mnn")
             ${SIAMIZE_MNN_SRC}/schema/current
         )
         target_compile_definitions(siamize PRIVATE SIAMIZE_MNN_GPU_ACCUM)
+        # Load-time graph optimization (mnn_graph.cpp): the ops it emits need
+        # NeuroJSON/MNN v3.5-gpu-opt6 or later
+        file(STRINGS ${SIAMIZE_MNN_SRC}/include/MNN/MNNDefine.h _mnn_graph_ops
+             REGEX "define MNN_SIAM_GRAPH_OPS")
+        if(_mnn_graph_ops)
+            # the linked library must have those ops too: with an older one
+            # staged, the program would build and then crash
+            if(_mnn_probe_lib)
+                file(STRINGS ${_mnn_probe_lib} _mnn_graph_lib
+                     REGEX "conv_3d_tc_halo_buf" LIMIT_COUNT 1)
+                if(NOT _mnn_graph_lib)
+                    message(FATAL_ERROR
+                        "${_mnn_probe_lib} is older than SIAMIZE_MNN_SRC="
+                        "${SIAMIZE_MNN_SRC}. Build that tree and stage its "
+                        "libMNN and include/ under ${MNN_ROOT}.")
+                endif()
+            endif()
+            target_compile_definitions(siamize PRIVATE SIAMIZE_MNN_GRAPH_OPT)
+        endif()
         # (the MEX targets take the same: GPU accumulation / post-processing)
         set(SIAMIZE_MNN_PRIVATE_INCS
             ${SIAMIZE_MNN_SRC}/source/backend/opencl
@@ -612,7 +631,7 @@ set(_siamize_mex_sources
 if(SIAMIZE_BACKEND STREQUAL "ort")
     list(APPEND _siamize_mex_sources src/engine_ort.cpp)
 elseif(SIAMIZE_BACKEND STREQUAL "mnn")
-    list(APPEND _siamize_mex_sources src/engine_mnn.cpp)
+    list(APPEND _siamize_mex_sources src/engine_mnn.cpp src/mnn_graph.cpp)
 endif()
 # Include directories differ by backend (different runtime headers).
 if(SIAMIZE_BACKEND STREQUAL "ort")
@@ -696,7 +715,7 @@ if(SIAMIZE_BUILD_MATLAB_MEX)
             target_compile_definitions(siamize_mex PRIVATE SIAMIZE_HAS_MNN)
             # the CL-error accessors and the GPU accumulator, as the CLI
             get_target_property(_cli_defs siamize COMPILE_DEFINITIONS)
-            foreach(_d SIAMIZE_MNN_HAS_CLERR SIAMIZE_MNN_GPU_ACCUM)
+            foreach(_d SIAMIZE_MNN_HAS_CLERR SIAMIZE_MNN_GPU_ACCUM SIAMIZE_MNN_GRAPH_OPT)
                 if(_d IN_LIST _cli_defs)
                     target_compile_definitions(siamize_mex PRIVATE ${_d})
                 endif()
@@ -904,7 +923,7 @@ if(SIAMIZE_BUILD_OCTAVE_MEX)
             set(_oct_cxxflags "${_oct_cxxflags} -DSIAMIZE_HAS_MNN")
             # the CL-error accessors and the GPU accumulator, as the CLI
             get_target_property(_cli_defs siamize COMPILE_DEFINITIONS)
-            foreach(_d SIAMIZE_MNN_HAS_CLERR SIAMIZE_MNN_GPU_ACCUM)
+            foreach(_d SIAMIZE_MNN_HAS_CLERR SIAMIZE_MNN_GPU_ACCUM SIAMIZE_MNN_GRAPH_OPT)
                 if(_d IN_LIST _cli_defs)
                     set(_oct_cxxflags "${_oct_cxxflags} -D${_d}")
                 endif()

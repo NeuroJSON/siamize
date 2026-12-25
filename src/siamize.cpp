@@ -2036,19 +2036,19 @@ int SIAMIZE_CLI_MAIN(int argc, char** argv) {
             }
 
             if (!second.empty() && !ahead) {
-                siam::prefetch_model(second);
+                siam::prefetch_model(second, device, engine_tuning.mnn_buffer);
             }
 
             siam::EngineTuning t = device_tunings.empty() ? engine_tuning : device_tunings[0];
             siam::prefetch_engines(items, threads, device, t, verbose);
         } else {
             if (!cached.empty()) {
-                siam::prefetch_model(cached);
+                siam::prefetch_model(cached, device, engine_tuning.mnn_buffer);
             }
 
             // a cascade's second-stage model too: parsed while the first stage runs
             if (!second.empty()) {
-                siam::prefetch_model(second);
+                siam::prefetch_model(second, device, engine_tuning.mnn_buffer);
             }
         }
     }

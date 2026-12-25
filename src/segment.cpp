@@ -356,17 +356,17 @@ SegmentInfo segment(const void* img, VoxelType type, int64_t X, int64_t Y, int64
                 }
 
                 if (!second.empty() && !ahead) {
-                    prefetch_model(second);
+                    prefetch_model(second, opts.device, opts.engine_tuning.mnn_buffer);
                 }
 
                 prefetch_engines(items, opts.threads, opts.device, opts.engine_tuning, opts.verbose);
             } else {
                 if (!cached.empty()) {
-                    prefetch_model(cached);
+                    prefetch_model(cached, opts.device, opts.engine_tuning.mnn_buffer);
                 }
 
                 if (!second.empty()) {
-                    prefetch_model(second);
+                    prefetch_model(second, opts.device, opts.engine_tuning.mnn_buffer);
                 }
             }
         }

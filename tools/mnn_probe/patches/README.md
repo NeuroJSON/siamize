@@ -250,3 +250,53 @@ SIAM v0.4 cascade, fold 0, kwong, RTX 5090 (MNN OpenCL, fp16 weights), warm runs
 Labels: identical at every step except the tensor-core stem (1 voxel of 8.4M).
 SIAM v0.3 reconverted with the native InstanceNorm: 3.0 -> 2.6 s (71 of 8.4M
 voxels change).
+
+# Load-time graph optimization and shared-halo Conv3D (`mnn-v3.5-gpu-opt6.patch`, on top of `v3.5-gpu-opt5`)
+
+Not a tag of the fork yet, and not siamize's default `MNN_REF`. To build with it:
+
+```bash
+git clone -b v3.5-gpu-opt5 https://github.com/NeuroJSON/MNN MNN-opt6 && cd MNN-opt6
+git apply <siamize>/tools/mnn_probe/patches/mnn-v3.5-gpu-opt6.patch
+```
+
+then build it as `scripts/fetch_mnn.sh` does (or push it as a branch / tag and set `MNN_REF`), stage its library and
+`include/` under `third_party/mnn`, and point `-DSIAMIZE_MNN_SRC` at the tree (CMake stops if the staged
+library is an older one). siamize sees `MNN_SIAM_GRAPH_OPS` in `MNNDefine.h` and compiles
+`src/mnn_graph.cpp` in; with an older MNN it builds and runs as before.
+
+| Change | Detail |
+|---|---|
+| siamize `src/mnn_graph.cpp` | Rewrites the graph in memory (~1 ms) when an OpenCL engine loads a `.mnn`; no reconversion. v0.3's seven-op normalizations become the native InstanceNorm; Add + LeakyReLU of the residual blocks fold into it as a second input; ConvTranspose3D stays on NC4HW4; the decoder's Concat becomes a second input of the Conv3D behind it; the logits stay NC4HW4. v0.3: 743 -> 165 ops, v0.4: 210 -> 137. |
+| Conv3D | `conv_3d_tc_halo_buf.cl`: one gather of the input tile plus halo per 32 channels instead of one per kernel position, no barrier between positions, weights read from global memory into the fragments; a padded-slab form for layers of a few hundred voxels, where any 16 consecutive padded positions are a fragment (0.41 -> 0.14 ms each, 22 per tile). On by default for sm_70 and sm_80+. |
+| Conv3D | Two inputs concatenated along the channels; dense packing of K for few-channel NCHW inputs (`TC_FLAT_CIN`: the first layer, 9.3 -> 1.25 ms); no fp32 copy of the weights when the tensor-core kernels are used. |
+| ConvTranspose3D | kernel == stride on the tensor cores (`TC_DECONV_OC4`): 24.5 -> 3.8 ms per tile. |
+| InstanceNorm | input read once for the statistics, chunks merged in parallel, optional residual input (OpenCL, CPU). |
+| OpenCL runtime | the live context is remembered per device, not only the last one. siamize sums all folds in one device accumulator (`Engine::gpu_accum_detach` / `gpu_accum_adopt`), which needs the folds' engines on one context; labels are computed on the GPU after the last fold. Labels unchanged. |
+| Session setup | weights packed in memory order by up to 16 threads (~200 -> 16-60 ms on TITAN V's host); `Interpreter::createFromOwnedBuffer` takes the model without copying it. siamize reads the file with several threads into huge pages (model load ~165 -> 16 ms) and starts OpenCL meanwhile. Labels unchanged. |
+| Pooling3D | native average pooling for kernel == stride (`pool3d_buf.cl`) instead of layout copies and 2D poolings. |
+
+TITAN V, kwong, fold 0, warm runs (kernel time per 192x192x128 tile: 325 -> 132 ms):
+
+| | `v3.5-gpu-opt5` | with the patch | peak VRAM |
+|---|---|---|---|
+| v0.3 | 5.0 s | 2.4 s | 6.2 -> 4.0 GB |
+| v0.3, `-P 256x256x192` | out of memory | 2.3 s | 7.4 GB |
+| v0.4 `--lowres` | 2.3 s | 1.5 s | |
+| v0.4 cascade | 16.9 s | 10.0 s | 8.0 -> 5.8 GB |
+
+Labels, of 8.4M voxels: with `MNN_CONV3D_TC=0` (fp32) the rewritten graph changes none. With tensor cores
+224 differ from `v3.5-gpu-opt5` (v0.4 `--lowres` 249, cascade 302); against the fp32 result, 249 differ where
+`v3.5-gpu-opt5` had 139: the first convolution and the transposed ones now round their input to fp16 too.
+
+Other GPUs, same scan, warm runs; GPU time per tile (default patch: 256x256x192, on the 8 GB card 192x192x128)
+and total time. "halo" is `MNN_CONV3D_HALO=1`; its labels are identical to `MNN_CONV3D_HALO=0` everywhere:
+
+| | v0.3: opt5 | no halo | halo | total | v0.4 cascade: opt5 | no halo | halo |
+|---|---|---|---|---|---|---|---|
+| RTX 5090 (sm_120) | 267 ms | 129 ms | 118 ms | 3.1 -> 2.0 s | 6.1 s | 4.6 s | 4.3 s |
+| RTX 4090 (sm_89) | 374 ms | 183 ms | 163 ms | 2.9 -> 1.8 s | 7.2 s | 5.5 s | 5.1 s |
+| RTX 3090 (sm_86) | 592 ms | 294 ms | 243 ms | 4.4 -> 2.4 s | 11.9 s | 8.5 s | 7.5 s |
+| RTX 2080 SUPER (sm_75) | 463 ms | 211 ms | 208 ms | 7.7 -> 4.2 s | 24.7 s | 15.5 s | 15.9 s |
+
+197-321 voxels differ from `v3.5-gpu-opt5`, as on TITAN V.

@@ -64,6 +64,15 @@ namespace siam {
  *   - Throw std::runtime_error on session/run failures (the driver
  *     catches and surfaces as user-visible messages).
  */
+/// The weighted logits summed so far, left on the device by one fold's engine
+/// for the next one's (Engine::gpu_accum_detach() / gpu_accum_adopt()).
+class GpuAccum {
+  public:
+    virtual ~GpuAccum() = default;
+    /// Add them into a host buffer (num_classes * Z*Y*X floats) instead.
+    virtual void add_to(float* logits_out) = 0;
+};
+
 class Engine {
   public:
     virtual ~Engine() = default;
@@ -89,7 +98,8 @@ class Engine {
     // (Gaussian-weighted, at the tile's volume offset) directly into a
     // device-resident full-volume buffer, so the big per-tile device->host
     // readback (and the host accumulate loop) are replaced by a single
-    // per-fold readback in gpu_accum_finish(). Only the MNN OpenCL backend
+    // readback in gpu_accum_finish(), after the last fold when the engines
+    // can hand the buffer on (gpu_accum_detach / gpu_accum_adopt). Only the MNN OpenCL backend
     // in fp32/BUFFER mode implements it; everything else keeps the host path.
 
     /// True if this engine can accumulate on the GPU for the current config.
@@ -133,6 +143,21 @@ class Engine {
     /// the device accumulator.
     virtual void gpu_accum_finish(float* logits_out) {
         (void)logits_out;
+    }
+
+    /// Take the device accumulator out of this engine, which can then be
+    /// destroyed, to go on with the next fold's. Null if unsupported: use
+    /// gpu_accum_finish().
+    virtual std::unique_ptr<GpuAccum> gpu_accum_detach() {
+        return nullptr;
+    }
+
+    /// Before gpu_accum_begin(): accumulate on top of an earlier engine's sum.
+    /// Returns false, leaving \a prev as it is, if this engine cannot reach it
+    /// (another device or OpenCL context).
+    virtual bool gpu_accum_adopt(std::unique_ptr<GpuAccum>& prev) {
+        (void)prev;
+        return false;
     }
 
     // ---- Optional GPU post-processing (label output) --------------------
@@ -199,8 +224,10 @@ make_engine(const std::string& model_path,
  *        make_engine() on the same path picks up the parsed model instead
  *        of reading the file itself. Lets the model load overlap the input
  *        load and preprocessing. A no-op for backends that don't support it.
+ *        \a device and \a mnn_buffer are those of the make_engine() to come
+ *        (the MNN OpenCL engine rewrites the model's graph as it loads it).
  */
-void prefetch_model(const std::string& model_path);
+void prefetch_model(const std::string& model_path, const std::string& device, bool mnn_buffer);
 
 /// Human-readable backend name baked in at compile time
 /// ("onnxruntime" / "mnn"). For --version output and logging.
