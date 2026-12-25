@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Fetch and build the patched MNN (NeuroJSON/MNN v3.5-gpu-opt5) into
+# Fetch and build the patched MNN (NeuroJSON/MNN v3.5-gpu-opt6) into
 # third_party/mnn/ so siamize built with `cmake -DSIAMIZE_BACKEND=mnn`
 # can find the include headers and libMNN.so / .dylib / .dll.
 #
 # Why a patched MNN: stock MNN 3.5.0 silently produces wrong logits on
 # SIAM-class workloads (>2 GB intermediate tensors after Conv3DTurn2D),
 # and decomposes Conv3D into thousands of geometry ops. The NeuroJSON/MNN
-# fork's `v3.5-gpu-opt5` tag is the production ref: it carries the
+# fork's `v3.5-gpu-opt6` tag is the production ref: it carries the
 # 12-file int64 audit (fixing offset arithmetic on the hot paths), the
 # native OpenCL Conv3D/Deconv3D path, the MatMul LWS fix, the
 # siam_mnn_*_cl_error diagnostics siamize uses, the native Vulkan
@@ -16,7 +16,9 @@
 # the CPU), an OpenCL Conv3D on NVIDIA tensor cores (sm_70+, inline PTX),
 # fp16-stored Conv3D weights (the default fold_<N>_fp16.mnn needs it), and
 # the native InstanceNorm + Conv3D tensor cores for 9 input channels that
-# the SIAM v0.4 (v04_*.mnn) models need.
+# the SIAM v0.4 (v04_*.mnn) models need, and the operators that siamize's
+# load-time graph optimization (src/mnn_graph.cpp) uses, with the
+# shared-halo tensor-core Conv3D.
 # `v3.5-vulkan-conv3d` is the same without those kernel optimizations,
 # `v3.5-opencl-conv3d` without the Vulkan work; `v3.5-int64fix` is the int64-only subset
 # (geometry-decomposed Conv3D, much slower). See tools/mnn_probe/patches/README.md.
@@ -27,7 +29,7 @@
 # clean rebuild: `rm -rf third_party/mnn third_party/mnn-build`.
 #
 # Environment variables:
-#   MNN_TAG       Git tag/branch in NeuroJSON/MNN. Default v3.5-gpu-opt5.
+#   MNN_TAG       Git tag/branch in NeuroJSON/MNN. Default v3.5-gpu-opt6.
 #   MNN_OPENCL    1 (default) to enable MNN's OpenCL backend, 0 to skip.
 #   MNN_VULKAN    1 to enable MNN's Vulkan backend, 0 (default) to skip.
 #   MNN_JOBS      Parallel make jobs. Default $(nproc) on Linux, sysctl
@@ -42,7 +44,7 @@ set -euo pipefail
 # and Vulkan Conv3D/Deconv3D + MatMul LWS fix + siam_mnn_*_cl_error
 # diagnostics. Pin MNN_REF=v3.5-int64fix for the slower int64-only subset.
 # MNN_TAG is accepted as a synonym for back-compat.
-MNN_REF="${MNN_REF:-${MNN_TAG:-v3.5-gpu-opt5}}"
+MNN_REF="${MNN_REF:-${MNN_TAG:-v3.5-gpu-opt6}}"
 MNN_TAG="$MNN_REF"   # used in stage-dir naming below
 MNN_OPENCL="${MNN_OPENCL:-1}"
 # MNN_VULKAN=1 also builds MNN's Vulkan backend. Opt-in (default 0) because the

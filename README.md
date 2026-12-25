@@ -422,7 +422,10 @@ What `scripts/fetch_mnn.sh` does:
 
 1. Downloads source archive from
    [NeuroJSON/MNN](https://github.com/NeuroJSON/MNN). Relevant refs:
-   - **`v3.5-gpu-opt5` (default)** — `v3.5-gpu-opt4` plus a native
+   - **`v3.5-gpu-opt6` (default)** — `v3.5-gpu-opt5` plus the operators
+     that siamize's load-time graph optimization uses, and a tensor-core
+     Conv3D that shares its halo between work-groups.
+   - `v3.5-gpu-opt5` — `v3.5-gpu-opt4` plus a native
      InstanceNorm (CPU and OpenCL; converter flag
      `MNN_INSTANCENORM_NATIVE=1`, with a fused LeakyReLU) and tensor-core
      Conv3D for 9 input channels and for the NCHW network input, which the
@@ -474,7 +477,7 @@ What `scripts/fetch_mnn.sh` does:
 
 First run takes ~15-20 min for the MNN compile; subsequent runs are
 cached at `third_party/mnn-build/`. Override the ref by passing
-`MNN_REF=<branch|tag|sha>` (default `v3.5-gpu-opt5`); e.g.
+`MNN_REF=<branch|tag|sha>` (default `v3.5-gpu-opt6`); e.g.
 `MNN_REF=v3.5-int64fix` for the minimal int64-only subset.
 
 For a self-contained binary with no `libMNN.so` to ship next to it,
@@ -541,9 +544,9 @@ MNN-relevant environment variables:
 | `MNN_VULKAN_HOST_IMPORT` | `1` | Opt-in `VK_EXT_external_memory_host` copies straight into the caller's buffer. Off by default: pinning the pages per copy costs more than the staging memcpy it saves. |
 | `MNN_VK_CONV3D_WTILE` / `_HTILE` / `_OCTILE` / `_LX` / `_LY` / `_LZ` | per layer size | Vulkan Conv3D tiling: output voxels along W and H and output-channel blocks per invocation, and the work-group shape (`MNN_VK_CONV3D_LOCAL` is an alias of `_LX`). Defaults, tuned on an RTX 5090: 2x1 voxels in 16x1x8 groups for >= 64k output voxels, 2x2 in 8x2x8 down to 8k, 1x1 in 8x4x4 below. Setting a variable overrides it for every layer; `tools/mnn_probe/layercheck.cpp` times alternatives. |
 | `MNN_CONV3D_TC` | `0` | OpenCL: don't use the NVIDIA tensor-core Conv3D (`conv_3d_tc_buf.cl`, sm_70+, default on); use the fp32 kernels. |
-| `MNN_CONV3D_HALO` | `1` / `0` | OpenCL, NVIDIA, with the `gpu-opt6` patch: force the shared-halo tensor-core Conv3D (`conv_3d_tc_halo_buf.cl`) on or off. Default: on where it was measured faster (Volta, RTX 30 / 40 / 50: sm_70, sm_80+); off on sm_75 (Turing, no gain). |
+| `MNN_CONV3D_HALO` | `1` / `0` | OpenCL, NVIDIA, with MNN `v3.5-gpu-opt6` or later: force the shared-halo tensor-core Conv3D (`conv_3d_tc_halo_buf.cl`) on or off. Default: on where it was measured faster (Volta, RTX 30 / 40 / 50: sm_70, sm_80+); off on sm_75 (Turing, no gain). |
 | `SIAMIZE_GPU_FOLDS` | `0` | MNN OpenCL, several folds: copy each fold's logits back and sum them on the CPU, instead of summing all folds on the GPU (default). |
-| `SIAMIZE_GRAPH_OPT` | `0` | MNN OpenCL, with the `gpu-opt6` patch: run the graph as it is in the `.mnn` file instead of rewriting it at load time (`src/mnn_graph.cpp`). |
+| `SIAMIZE_GRAPH_OPT` | `0` | MNN OpenCL, with MNN `v3.5-gpu-opt6` or later: run the graph as it is in the `.mnn` file instead of rewriting it at load time (`src/mnn_graph.cpp`). |
 | `SIAMIZE_GPU_POST` | `0` | MNN OpenCL: keep the label post-processing (normalize, back-resample, argmax) on the CPU. By default, for label output from one fold on one GPU, it runs on the GPU from the device-side logits accumulator and only one byte per voxel is read back (RTX 5090: 8.9 -> 5.7 s, peak RAM 3.1 -> 1.4 GB, identical labels). |
 | `SIAMIZE_ENGINE_PREFETCH` | `0` | MNN: don't build the engines ahead. By default the first engine is built in the background while the input loads, and with >= 20 GB of VRAM each later one (other folds, the v0.4 cascade's second stage) while the previous one runs; `0` keeps only the model-parse prefetch. |
 | `SIAMIZE_PHASE` | `1` | Print per-phase timings (input load, preprocessing, model load, tiles, post-processing, save) and the engine's setup times. |

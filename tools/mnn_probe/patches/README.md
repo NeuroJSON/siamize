@@ -219,7 +219,7 @@ SIAM folds 0-4: 566 -> 283 MB each, 0 of 141M weights changed (the `.mnn` came f
 gzipped 120-134 -> 93-104 MB. Labels identical to the fp32 files on OpenCL (TITAN V, RTX 5090) and the CPU
 backend. RTX 5090 end to end 4.5 -> 3.6 s (session setup 1.40 -> 0.66 s).
 
-# Native InstanceNorm and the SIAM v0.4 cascade (`v3.5-gpu-opt5`, siamize's default `MNN_REF`)
+# Native InstanceNorm and the SIAM v0.4 cascade (`v3.5-gpu-opt5`)
 
 Two commits on top of the fork's `pz-fast-weight-pack` branch (branch `siam-v04`, tag `v3.5-gpu-opt5`).
 
@@ -251,18 +251,12 @@ Labels: identical at every step except the tensor-core stem (1 voxel of 8.4M).
 SIAM v0.3 reconverted with the native InstanceNorm: 3.0 -> 2.6 s (71 of 8.4M
 voxels change).
 
-# Load-time graph optimization and shared-halo Conv3D (`mnn-v3.5-gpu-opt6.patch`, on top of `v3.5-gpu-opt5`)
+# Load-time graph optimization and shared-halo Conv3D (`v3.5-gpu-opt6`, siamize's default `MNN_REF`)
 
-Not a tag of the fork yet, and not siamize's default `MNN_REF`. To build with it:
-
-```bash
-git clone -b v3.5-gpu-opt5 https://github.com/NeuroJSON/MNN MNN-opt6 && cd MNN-opt6
-git apply <siamize>/tools/mnn_probe/patches/mnn-v3.5-gpu-opt6.patch
-```
-
-then build it as `scripts/fetch_mnn.sh` does (or push it as a branch / tag and set `MNN_REF`), stage its library and
-`include/` under `third_party/mnn`, and point `-DSIAMIZE_MNN_SRC` at the tree (CMake stops if the staged
-library is an older one). siamize sees `MNN_SIAM_GRAPH_OPS` in `MNNDefine.h` and compiles
+One commit on top of `v3.5-gpu-opt5` (branch `siam-v04`, tag `v3.5-gpu-opt6`); `mnn-v3.5-gpu-opt6.patch` is
+the same change as a patch. `scripts/fetch_mnn.sh` builds it, and CMake finds the source tree it leaves under
+`third_party/mnn-build/`; for a tree elsewhere pass `-DSIAMIZE_MNN_SRC` (CMake stops if the staged library is
+an older one). siamize sees `MNN_SIAM_GRAPH_OPS` in `MNNDefine.h` and compiles
 `src/mnn_graph.cpp` in; with an older MNN it builds and runs as before.
 
 | Change | Detail |

@@ -346,11 +346,13 @@ elseif(SIAMIZE_BACKEND STREQUAL "mnn")
         endif()
     endif()
 
-    # A pip build: the MNN source tree scripts/fetch_mnn.sh built the staged
-    # libMNN.a from (third_party/mnn-build/MNN-<ref>, the ref in the stage's
-    # .fetch_mnn_config), for the GPU accumulator below.
+    # The MNN source tree scripts/fetch_mnn.sh built the staged libMNN from
+    # (third_party/mnn-build/MNN-<ref>, the ref in the stage's
+    # .fetch_mnn_config), for the GPU accumulator and the load-time graph
+    # optimization below: most of the MNN backend's speed.
+    # -DSIAMIZE_MNN_SRC=OFF builds without them.
     # (not with MSVC yet: the accumulator has not been built there)
-    if(SKBUILD AND NOT MSVC AND NOT SIAMIZE_MNN_SRC AND EXISTS ${MNN_ROOT}/.fetch_mnn_config)
+    if(NOT MSVC AND NOT DEFINED SIAMIZE_MNN_SRC AND EXISTS ${MNN_ROOT}/.fetch_mnn_config)
         file(READ ${MNN_ROOT}/.fetch_mnn_config _mnn_stamp)
         string(REGEX MATCH "ref=([^ \n]+)" _ref_match "${_mnn_stamp}")
         set(_mnn_src_guess ${CMAKE_SOURCE_DIR}/third_party/mnn-build/MNN-${CMAKE_MATCH_1})
