@@ -32,7 +32,7 @@
 #include <thread>
 
 #ifndef SIAMIZE_VERSION_STR
-#define SIAMIZE_VERSION_STR "0.2.0"
+#define SIAMIZE_VERSION_STR "0.4.0"
 #endif
 
 namespace siam {
