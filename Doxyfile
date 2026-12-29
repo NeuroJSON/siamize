@@ -9,7 +9,7 @@
 
 PROJECT_NAME           = "siamize"
 PROJECT_NUMBER         = 0.1.0
-PROJECT_BRIEF          = "Native C++/ONNX port of SIAM v0.3 brain segmentation"
+PROJECT_BRIEF          = "Native C++ port of SIAM full-head MRI/CT segmentation"
 OUTPUT_DIRECTORY       = build/doc
 OUTPUT_LANGUAGE        = English
 CREATE_SUBDIRS         = NO

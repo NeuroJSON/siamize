@@ -1,5 +1,5 @@
 /***************************************************************************//**
-**  \mainpage siamize - native C++ port of SIAM v0.3 brain segmentation
+**  \mainpage siamize - native C++ port of SIAM full-head MRI/CT segmentation
 **
 **  \author    Qianqian Fang <q.fang at neu.edu>
 **  \copyright Qianqian Fang, 2026

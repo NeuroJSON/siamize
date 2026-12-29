@@ -1,10 +1,10 @@
 # siamize for Python
 
-SIAM head and brain MRI segmentation ([Valabregue et al., 2026](https://arxiv.org/abs/2605.02737))
+SIAM full-head MRI/CT segmentation ([Valabregue et al., 2026](https://arxiv.org/abs/2605.02737))
 in native C++. The networks run on any OpenCL GPU (NVIDIA, AMD, Intel, Apple) or on the CPU, through
 [MNN](https://github.com/NeuroJSON/MNN). No PyTorch is needed. This is the pipeline of the
 [siamize](https://github.com/NeuroJSON/siamize) command line program and its MATLAB/Octave MEX, so the
-labels are the same.
+labels are the same. The input is a head MRI of any contrast, or a CT scan.
 
 ```
 pip install siamize            # with numpy, jdata and bjdata

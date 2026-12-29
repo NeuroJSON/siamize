@@ -4,9 +4,9 @@
 
 * **Copyright**: (C) Qianqian Fang (2026) \<q.fang at neu.edu>
 * **License**: Apache License, Version 2.0
-* **Version**: 0.4.0
+* **Version**: 0.4.0 (Beryl)
 * **GitHub**: [https://github.com/NeuroJSON/siamize](https://github.com/NeuroJSON/siamize)
-* **Parent toolbox**: [siamize](../README.md) — native C++/ONNX port of SIAM v0.3
+* **Parent toolbox**: [siamize](../README.md) — native C++ port of SIAM
 
 ---
 
@@ -31,7 +31,7 @@
 `matlab/` ships the MATLAB / GNU Octave interface to siamize:
 
 1. **`siamex.mex*`** — a thin C++ MEX entry point that wraps the same
-   preprocess → ORT inference → postprocess pipeline as the standalone CLI
+   preprocess → inference (ONNX Runtime or MNN) → postprocess pipeline as the standalone CLI
    binary. Built against the bundled `siamize_core` sources, so MEX-side and
    CLI predictions are bit-identical.
 2. **`siamize.m`** — a pure MATLAB/Octave dispatcher. Handles model name
@@ -242,17 +242,25 @@ siamize CLI long flags (hyphens become underscores in MATLAB):
 
 | Key | CLI counterpart | Value |
 |---|---|---|
-| `'compute'` | `-c / --compute` | `'auto'` (default), `'cpu'`, `'cuda'`, `'tensorrt'`, `'coreml'` |
+| `'compute'` | `-c / --compute` | `'auto'` (default), `'cpu'`, `'cuda'`, `'tensorrt'`, `'coreml'`; MNN builds: `'auto'`, `'cpu'`, `'opencl'`, `'vulkan'`, `'metal'` |
+| `'siam'` | `--siam` | `0.3` (default, 18 classes) or `0.4` (9 classes) |
+| `'lowres'` | `--lowres` | logical (default false). With `'siam', 0.4`: the 1 mm first stage only. |
+| `'models_lowres'` | `--models-lowres` | with `'siam', 0.4`: the first stage's models (default: matching the `models` argument) |
+| `'parcel'` | `--parcel` | `'dk'`: also return the 68 Desikan-Killiany cortical regions as a second output, `[nii, dk] = siamize(...)`, and write them to `<output>_dk.<ext>`. Labels only. |
+| `'parcel_merge'` | `--parcel-merge` | logical (default false). Put the regions into the labels instead, as 100 + the region. |
+| `'parcel_weights'` | `--parcel-weights` | char: other DKatlas weights |
 | `'thread'` | `-t / --thread` | int (default 0 = `min(hardware_concurrency, 16)`) |
-| `'gpu'` | `-G / --gpu` | int (0-based device id; matches `nvidia-smi -L` indices, see [parent README](../README.md#engine-choice--gpu-portability)) |
-| `'patch'` | `-P / --patch` | `[pz, py, px]` (default `[256 256 192]`; requires dynamic-axes ONNX) |
-| `'spacing'` | `-u / --spacing` | double mm (default 0.75) |
-| `'classes'` | `-C / --classes` | int (default 18, matches SIAM v0.3) **or** `'spm'` to remap to SPM12's 6 TPM channels (GM, WM, CSF, Bone, Soft, Air). Works for both labels and TPM. |
+| `'gpu'` | `-G / --gpu` | int (0-based device id; matches `nvidia-smi -L` indices, see [parent README](../README.md#engine-choice--gpu-portability)), or a mask such as `'11'` to use [several GPUs](../README.md#several-gpus) |
+| `'workload'` | `-W / --workload` | `[w1 w2 ...]`: the shares of the GPUs in the `'gpu'` mask (default: a shared queue) |
+| `'step'` | `--step` | stride of the sliding window as a fraction of the patch (default 0.5) |
+| `'patch'` | `-P / --patch` | `[pz, py, px]` (default `[256 256 192]`, or `[192 192 192]` with SIAM v0.4; requires dynamic-axes ONNX) |
+| `'spacing'` | `-u / --spacing` | double mm (default 0.75; SIAM v0.4: 0.5, or 1.0 with `'lowres'`) |
+| `'classes'` | `-C / --classes` | int (default 18 for SIAM v0.3, 9 for v0.4) **or** `'spm'` to merge into SPM12's 6 tissues: labels 0 Air, 1 GM, 2 WM, 3 CSF, 4 Bone, 5 Soft; TPM channels GM, WM, CSF, Bone, Soft, Air. |
 | `'trt_cache'` | `--trt-cache-dir` | char (default `~/.cache/siamize/trt`) |
 | `'verbose'` | `-v / --verbose` | logical (default **true**). Set to false to silence the per-stage `[tag]` log lines. Output flushes live via `mexEvalString("drawnow;")`. |
 | `'arena'` | `--no-arena` | logical (default true = arena ON). false = `--no-arena` (saves ~16 GB RSS on the 18-class model at ~1.5× wall). |
 | `'lowmem'` | `--lowmem` | logical (default false). True forces the full low-memory preset (smaller patch + tighter EP knobs). Auto-applied on hosts with < 14 GB free RAM. |
-| `'upsample'` | `--upsample` | logical (default false). True returns labels / TPM at the network's internal 0.75 mm canonical-RAS grid instead of resampling back to the input grid. The MEX returns the new affine as a second output arg, and `siamize.m` writes it into `nii.NIFTIHeader.Affine` automatically. |
+| `'upsample'` | `--upsample` | logical (default false). True returns labels / TPM at the network's internal canonical-RAS grid (0.75 mm, or 0.5 mm with SIAM v0.4) instead of resampling back to the input grid. The MEX returns the new affine as a second output arg, and `siamize.m` writes it into `nii.NIFTIHeader.Affine` automatically. |
 | `'cudnn_max_workspace'` | `--cudnn-max-workspace` | 0 or 1 (default 1) |
 | `'arena_extend'` | `--arena-extend` | `'power'` (default) or `'same'` |
 | `'cudnn_algo'` | `--cudnn-algo` | `'default'` / `'heuristic'` / `'exhaustive'` |
@@ -282,6 +290,9 @@ siamize('in.nii.gz', 'lab.nii.gz', 0:4, ...
         'cudnn_max_workspace', 0, ...
         'arena_extend', 'same', ...
         'patch', [192 192 128]);
+
+% SIAM v0.4, and the cortical regions as a second output:
+[nii, dk] = siamize('in.nii.gz', 'lab.nii.gz', 0, 'siam', 0.4, 'parcel', 'dk');
 
 % multi-GPU box, pick GPU 1 of N:
 siamize('in.nii.gz', 'lab.nii.gz', 0:4, 'compute', 'cuda', 'gpu', 1);

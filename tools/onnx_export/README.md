@@ -1,6 +1,6 @@
 # tools/onnx_export/
 
-PyTorch → ONNX export pipeline for SIAM v0.3.
+PyTorch → ONNX export pipeline for SIAM.
 
 ## Scripts
 

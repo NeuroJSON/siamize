@@ -1,23 +1,59 @@
-# siamize - native C++/ONNX port of SIAM v0.3 brain segmentation
+# siamize - native C++ port of SIAM full-head MRI/CT segmentation
 
 [![ci](https://github.com/NeuroJSON/siamize/actions/workflows/ci.yml/badge.svg)](https://github.com/NeuroJSON/siamize/actions/workflows/ci.yml)
 
 * **Copyright**: (C) Qianqian Fang (2026) \<q.fang at neu.edu>
 * **License**: Apache License, Version 2.0
-* **Version**: 0.4.0 (Agate)
+* **Version**: 0.4.0 (Beryl)
 * **GitHub**: [https://github.com/NeuroJSON/siamize](https://github.com/NeuroJSON/siamize)
 * **Docker**: [https://hub.docker.com/r/openjdata/siamize](https://hub.docker.com/r/openjdata/siamize)
-* **Upstream**: [https://github.com/romainVala/SIAM](https://github.com/romainVala/SIAM) — SIAM v0.3 by Valabregue, Khemir, Bardinet, Rousseau, Auzias & Dorent (2026), [arXiv:2605.02737](https://arxiv.org/abs/2605.02737)
+* **Upstream**: [https://github.com/romainVala/SIAM](https://github.com/romainVala/SIAM) — SIAM by Valabregue, Khemir, Bardinet, Rousseau, Auzias & Dorent (2026), [arXiv:2605.02737](https://arxiv.org/abs/2605.02737)
 
 **Acknowledgement:** This project uses resources and data formats developed as part of the [NeuroJSON project](https://neurojson.org) supported by US National Institute of Health (NIH) grant [U24-NS124027](https://reporter.nih.gov/project-details/10308329).
 
 ---
 
+## What's new
+
+### v0.4.0 (Beryl)
+
+- **SIAM v0.4** (`--siam 0.4`): a 1 mm stage followed by a 0.5 mm stage, 9 tissue
+  classes. SIAM v0.3 (18 classes) is still the default. [More](#siam-v04---siam-04)
+- **Python module**: `pip install siamize`, then `siamize.segment("t1.nii.gz")`.
+  [More](#python-module)
+- **Cortical parcellation** (`--parcel dk`): the 68 Desikan-Killiany regions, in
+  about 2 s on a GPU. [More](#cortical-parcellation---parcel-dk)
+- **Several GPUs at once** (`-G 0101`). [More](#several-gpus)
+- **Faster on GPUs**: SIAM v0.3, one fold, takes 1.3 s on an RTX 5090 and 1.8 s on an
+  RTX 4090. [More](#mnn-opencl-v040)
+- **Smaller files**: 16-bit probability maps (about 15 times smaller), `slabelac` label
+  maps in JNIfTI (about 3 times smaller than zlib), and half-size MNN weights.
+- **Label names and colors** are stored in NIfTI label maps too.
+
+**Check your scripts when upgrading from v0.2.0:**
+
+- `-C spm` label maps are now 0 Air, 1 GM, 2 WM, 3 CSF, 4 Bone, 5 Soft tissue; GM used
+  to be 0. The channel order of `--tpm -C spm` has not changed.
+- `--tpm` files are 16-bit integers with a scale factor (NIfTI `scl_slope`, JNIfTI
+  `ScaleSlope`). `--tpm-bits 32` writes float32, as before.
+- JNIfTI label maps need jsonlab 2.9.9 or later, or jdai. `--jdata zip=zlib` writes
+  them for older readers.
+- MNN builds need the current MNN fork: run `scripts/fetch_mnn.sh` again.
+
+All changes: [v0.4.0](RELEASE-v0.4.0.md), [v0.2.0](RELEASE-v0.2.0.md).
+
+---
+
 ## Table of Contents
 
+- [What's new](#whats-new)
 - [Overview](#overview)
 - [Quickstart](#quickstart)
-  - [Optional: MNN backend (vendor-neutral GPU)](#optional-mnn-backend-vendor-neutral-gpu)
+  - [MNN / OpenCL backend (recommended for GPUs)](#mnn--opencl-backend-recommended-for-gpus)
+  - [Run](#3-run)
+  - [Cortical parcellation](#cortical-parcellation---parcel-dk)
+  - [Several GPUs](#several-gpus)
+  - [SIAM v0.4](#siam-v04---siam-04)
 - [Docker](#docker)
 - [MATLAB / GNU Octave bindings](#matlab--gnu-octave-bindings)
 - [Python module](#python-module)
@@ -34,9 +70,15 @@
 
 ## Overview
 
-A native, vendor-neutral port of [SIAM v0.3](https://github.com/romainVala/SIAM)
-— the *Segment It All Model* for head/brain tissue segmentation — that runs
-without PyTorch, nnU-Net, or torchio at deployment time.
+A native, vendor-neutral port of [SIAM](https://github.com/romainVala/SIAM)
+— the *Segment It All Model* for full-head tissue segmentation — that runs
+without PyTorch, nnU-Net, or torchio at deployment time. It is a command line program,
+a [MATLAB / Octave function](#matlab--gnu-octave-bindings) and a [Python module](#python-module).
+
+**Input images.** SIAM does not depend on the contrast: the same model takes T1w, T2w,
+FLAIR and UTE MRI, and CT. In the [SIAM paper](https://arxiv.org/abs/2605.02737), CT was
+tested for the skull only: a Dice score of 91.6 % on 9 subjects, against 88.7 to 92.2 %
+on their MRI scans. Check the soft-tissue labels of a CT scan before you rely on them.
 
 `siamize` ships:
 
@@ -44,17 +86,16 @@ without PyTorch, nnU-Net, or torchio at deployment time.
    inference using only PyTorch + numpy + nibabel + scipy +
    `dynamic_network_architectures`. No nnU-Net, no torchio, no SimpleITK.
 2. An **ONNX export pipeline** (`tools/onnx_export/`) that converts each fold
-   of the SIAM v0.3 ResEnc-UNet to fp16 `.onnx`, validating against (1).
-3. A **C++ standalone binary** (`src/`) — 232 KB executable + 23 MB
-   `libonnxruntime.so` + per-fold 270 MB `.onnx` — drop-in for `siam-pred`
-   with no Python at runtime. An alternative
-   [MNN](https://github.com/alibaba/MNN) backend (~7 MB `libMNN.so` +
-   per-fold 283 MB native-Conv3D `.mnn` with fp16-stored weights) is available via
-   `-DSIAMIZE_BACKEND=mnn` for vendor-neutral GPU support
-   (OpenCL / Vulkan / Metal); see [the MNN section](#optional-mnn-backend-vendor-neutral-gpu)
-   below.
+   of the SIAM ResEnc-UNets to fp16 `.onnx`, validating against (1).
+3. A **C++ standalone binary** (`src/`), a drop-in for `siam-pred` with no Python
+   at runtime. It is built with one of two backends:
+   - **OpenCL**, through [MNN](https://github.com/NeuroJSON/MNN) (`make opencl`): the
+     most optimized one, for GPUs of any vendor (NVIDIA, AMD, Intel) and the CPU.
+     The Python module uses it too. See [the MNN section](#mnn--opencl-backend-recommended-for-gpus).
+   - **ONNX Runtime** (`make`, `make cuda`): the CPU, NVIDIA CUDA / TensorRT and
+     Apple Core ML.
 
-Accuracy vs original SIAM on the bundled `sub-01_T1w.nii.gz`
+Accuracy of SIAM v0.3 vs the original on the bundled `sub-01_T1w.nii.gz`
 (5-fold ensemble, 18 classes):
 
 | Pipeline | Voxel agreement | Worst per-class Dice |
@@ -103,7 +144,10 @@ scripts/fetch_weights.sh     # downloads the 5 fp16 .onnx folds (~1.35 GB) into 
 
 ### 2. Build the C++ binary
 
-CPU-only (default):
+For a GPU, `make opencl` is the recommended build: see
+[MNN / OpenCL backend](#mnn--opencl-backend-recommended-for-gpus).
+
+CPU-only, with ONNX Runtime (the default of plain `make`):
 
 ```bash
 make            # convenience target -- wraps cmake configure + build
@@ -391,7 +435,7 @@ InstanceNorm rewrite to any fp16/fp32 SIAM ONNX; it's how the
 `doc=dynshape`. Useful if you want to re-export with different
 fold or quantization choices.
 
-### Optional: MNN backend (vendor-neutral GPU)
+### MNN / OpenCL backend (recommended for GPUs)
 
 siamize can also build against [Alibaba's MNN](https://github.com/alibaba/MNN)
 runtime instead of ONNX Runtime. Pick this when you want GPU acceleration
@@ -531,8 +575,8 @@ MNN-relevant CLI flags:
 | `-c {auto\|cpu\|opencl\|vulkan\|metal}` | `auto` | MNN forward type. `auto` picks OpenCL when MNN was built with `MNN_OPENCL=ON`, else CPU. `vulkan` needs `MNN_VULKAN=1 scripts/fetch_mnn.sh` (see [Vulkan](#vulkan)); `metal` needs `MNN_METAL`. |
 | `-G N` / `-G P:D` | `0` | OpenCL/Vulkan device. `-G N` is a **1-based flat index** over every OpenCL device across all platforms in `clinfo -l` order (CPU-OpenCL / PoCL included), so `-G 1` reaches a GPU on a non-zero platform without the `P:D` form; `-G 0` = auto (first GPU). Run `--list-gpu` to see the index→device table. Selecting a non-GPU device routes to the (multithreaded) CPU backend with a warning. `-G P:D` is a raw MNN platform/device escape hatch (P is MNN's post-swap order — NVIDIA/AMD first — not `clinfo`). MNN's `MNNDeviceContext` device selection is wired up correctly (it honors the chosen platform+device, including platform 0). With `-c vulkan`, `-G N` is a 1-based index over Vulkan devices in `vulkaninfo --summary` order (`-G 1` = `GPU0`) and `-G P:D` uses `D`; it is forwarded as `MNN_VULKAN_DEVICE`. |
 | `--list-gpu` | — | List all OpenCL devices with their (1-based) `-G` index, then exit. |
-| `--mnn-buffer` | **on (BUFFER)** | MNN OpenCL memory layout: `cl_mem` BUFFER (default) vs `image2d_t`. BUFFER is required for the shipped native-Conv3D fp32 weights (`mnn_n3d`); without it OpenCL falls through to a slow ~3300-op geometry decomposition. Use `--mnn-image` to force IMAGE mode (only needed for the legacy int8 `mnn_i8a` weights on drivers whose `conv_2d_buf` int kernel fails to JIT-compile). |
-| `--mnn-fp16` | off | Maps to MNN's `Precision_Normal` — fp16 storage for activations + fp32 compute. Cuts VRAM ~2× on the MNN-OpenCL path. No FLOPs speedup on NVIDIA OpenCL (no Tensor Core access from OpenCL); useful win on Mali / Adreno / Intel Arc. On Vulkan it stores activations and weights in fp16 (the native Conv3D still accumulates in fp32): ~9 % faster end-to-end on RTX 4090 / 5090, 99.995 % voxel agreement with fp32. |
+| `--mnn-buffer` | **on (BUFFER)** | MNN OpenCL memory layout: `cl_mem` BUFFER (default) vs `image2d_t`. BUFFER is required for the shipped native-Conv3D weights (`mnn_f16`, `mnn_n3d`); without it OpenCL falls through to a slow ~3300-op geometry decomposition. Use `--mnn-image` to force IMAGE mode (only needed for the legacy int8 `mnn_i8a` weights on drivers whose `conv_2d_buf` int kernel fails to JIT-compile). |
+| `--mnn-fp16` | off | Maps to MNN's `Precision_Low`: fp16 storage and compute, with a small accuracy cost. No effect on devices that report `fp16:0`. Meant for AMD, Intel and mobile GPUs: on NVIDIA OpenCL the default (fp32) already uses the tensor cores, and only the default does the post-processing on the GPU. On Vulkan it stores activations and weights in fp16 (the native Conv3D still accumulates in fp32): ~9 % faster end-to-end on RTX 4090 / 5090, 99.995 % voxel agreement with fp32. |
 
 MNN-relevant environment variables:
 
@@ -552,7 +596,7 @@ MNN-relevant environment variables:
 | `SIAMIZE_PHASE` | `1` | Print per-phase timings (input load, preprocessing, model load, tiles, post-processing, save) and the engine's setup times. |
 | `MNN_CONV3D_LEGACY` | `1` | OpenCL: use the original `conv_3d_buf_nc4dhw4` / `_t22` Conv3D kernels instead of `conv_3d_buf_opt` (A/B comparison). |
 | `MNN_LAYERNORM_NOSPLIT` | `1` | OpenCL and Vulkan: keep the one-work-group-per-row LayerNorm kernels instead of the split-row path used for rows of >= 64k values. |
-| `SIAMIZE_PRECISION` | `High` (default) / `Normal` / `Low` | Maps to `BackendConfig::PrecisionMode`. `Normal` is the same as `--mnn-fp16`. `Low` enables fp16 compute, useful for non-NVIDIA OpenCL. |
+| `SIAMIZE_PRECISION` | `high` (default) / `normal` / `low` | Maps to `BackendConfig::PrecisionMode`. `low` is the same as `--mnn-fp16`. `normal` stores in fp16 and accumulates in fp32. |
 
 Weights are served as pre-converted `.mnn` binaries from
 `doc=mnn_f16` on NeuroJSON. Files are dynamic-shape and run on the
@@ -588,8 +632,7 @@ Trade-offs vs the ORT path:
   NVIDIA, AMD, Intel, Apple Silicon, and ARM SBCs without per-EP
   prebuilt bundles.
 - **+** Native-Conv3D fast path is competitive with ORT-CUDA on
-  modern NVIDIA hardware (~12-16 s/fold on RTX 5090, ~31 s/fold on
-  Titan V) and runs across vendors that ORT-CUDA doesn't cover.
+  modern NVIDIA hardware (see [Performance](#mnn-opencl-v040)) and runs across vendors that ORT-CUDA doesn't cover.
 - **+** MATLAB / Octave MEX targets: `make openclmex`,
   `make opencloct` (see `matlab/README.md`).
 - **~** Weights are the same size as the fp16 ONNX bundle (~283 MB /
@@ -613,7 +656,7 @@ build directories (`build/` for ORT, `build-mnn/` for MNN).
 ### 3. Run
 
 ```bash
-# Full 5-fold ensemble (the digit shortcut expands to fold_<N>_fp16.onnx;
+# Full 5-fold ensemble (the digit shortcut expands to fold_<N>_fp16.onnx or .mnn;
 # any missing weight auto-downloads into the shared cache).
 build/siamize -i input.nii.gz -o output.nii.gz -M 0,1,2,3,4 -v
 
@@ -639,14 +682,18 @@ The most-used options beyond `-i / -o / -M / -c`:
 |---|---|
 | `-v / --verbose` | progress messages (default ON since 0.1.0). Pair with `-q / --quiet` to silence. |
 | `-G N` or `-G P:D` | GPU device. `-G N` = CUDA / TensorRT device id (matches `nvidia-smi -L`; siamize sets `CUDA_DEVICE_ORDER=PCI_BUS_ID`); for the MNN backend it is a 1-based flat OpenCL device index across all platforms (run `--list-gpu` for the mapping). `-G P:D` = raw MNN OpenCL/Vulkan platform `P` + device `D`. |
+| `-G 0101` + `-W a,b` | Run on [several GPUs](#several-gpus) at once; `-W` sets their shares. |
+| `--siam 0.3\|0.4` + `--lowres` | SIAM version, default `0.3`; see [SIAM v0.4](#siam-v04---siam-04). `--lowres` runs only v0.4's 1 mm stage. |
+| `--parcel dk`, `--parcel-merge` | [Cortical parcellation](#cortical-parcellation---parcel-dk), as a second file or merged into the labels. |
+| `--step r` | Stride of the sliding window as a fraction of the patch, default `0.5`. `0.75` or `1` is faster, with slightly more error at the seams. |
 | `--list-gpu` | (MNN build) list all OpenCL devices with their 1-based `-G` index, then exit. |
 | `-t N` | CPU worker threads. Default auto = `min(hc, 16)` (ORT) / `min(hc, 32)` (MNN). |
-| `-P ZxYxX` | Sliding-window patch size, default `256x256x192`. Smaller patches → lower peak memory, more tiles. Requires dynamic-axes ONNX. |
-| `-u S` | Target isotropic spacing in mm, default `0.75`. |
-| `-C N\|spm` | Output classes. `-C 18` (default, SIAM v0.3) or `-C spm` to remap to SPM12's 6 TPM channels (GM, WM, CSF, Bone, Soft, Air). |
+| `-P ZxYxX` | Sliding-window patch size, default `256x256x192` (v0.4: `192x192x192`). Smaller patches → lower peak memory, more tiles. Requires dynamic-axes ONNX. |
+| `-u S` | Target isotropic spacing in mm, default `0.75` (v0.4: `0.5`, or `1.0` with `--lowres`). |
+| `-C N\|spm` | Output classes. Default: `18` (SIAM v0.3) or `9` (v0.4). `-C spm` merges them into SPM12's 6 tissues: labels 0 Air, 1 GM, 2 WM, 3 CSF, 4 Bone, 5 Soft; `--tpm` channels GM, WM, CSF, Bone, Soft, Air. |
 | `--tpm [0\|1]` + `--tpm-t T` | Write a 4D tissue probability map (per-voxel softmax over classes) instead of a uint8 labelmap. `--tpm-t > 1` softens the softmax. |
 | `--tpm-bits 16\|8\|32` | TPM storage. `16` (default): uint16 `round(p*65535)`, max error 7.7e-6, the argmax labels unchanged, ~14-17× smaller than float32 (kwong scan: 334 MB → 24 MB `.bnii`, 327 MB → 19 MB `.nii.gz`). `8`: uint8, error 2e-3 (~5 MB). `32`: exact float32. The scale is stored as NIfTI `scl_slope` / JNIfTI `ScaleSlope` (`ScaleOffset` 0), so readers that apply it get probabilities in [0, 1]. |
-| `--upsample` | Save at the network's internal 0.75 mm canonical-RAS grid instead of resampling back to the input grid. |
+| `--upsample` | Save at the network's internal canonical-RAS grid (0.75 mm, or 0.5 mm with v0.4) instead of resampling back to the input grid. |
 | `--shuffle` | Apply the JData `_ArrayShuffle_` byte-shuffle (element size: 4 for float32, 2 for uint16) before zlib on TPM `.jnii`/`.bnii` output. 1.5-2.5× smaller float32 payload, ~10% smaller uint16, for spec-compliant readers. |
 | `--lowmem` | Force the full low-memory preset (smaller patch + tighter EP knobs). Auto-applied on hosts with < 14 GB free RAM / < 12 GB free VRAM. |
 | `--no-arena` | Disable ORT's CPU memory arena (saves ~16 GB peak RSS on the 18-class model at ~1.5× wall cost). |
@@ -707,9 +754,8 @@ ensemble).
 `.jnii` / `.bnii` labelmap and TPM outputs additionally carry a
 JGIFTI-style `LabelTable` at
 `NIFTIHeader._DataInfo_.LabelTable` — anatomical names + per-tissue
-RGBA colors keyed by label ID. Two presets are emitted automatically:
-the full SIAM v0.3 18-class dictionary (default), or the SPM12
-6-class dictionary when `--classes spm` is set. The `--classes spm`
+RGBA colors keyed by label ID: SIAM v0.3's 18 classes, v0.4's 9 classes, or
+SPM12's 6 tissues when `--classes spm` is set. The `--classes spm`
 label map is 0 Air (the background), 1 GM, 2 WM, 3 CSF, 4 Bone,
 5 Soft; its `--tpm` map keeps spm12/tpm/TPM.nii's channel order (GM,
 WM, CSF, Bone, Soft, Air). Viewers that honour the
@@ -726,6 +772,36 @@ before zlib), giving 1.5-2.5× smaller fp32 files at no decode cost on
 JData-spec-compliant readers (siamize itself, jsonlab 2.9.9+, jdai).
 Default OFF for interop with jsonlab 2.9.8, which doesn't implement
 the unshuffle.
+
+### Cortical parcellation (`--parcel dk`)
+
+`--parcel dk` also divides the cerebral gray matter into the 68 Desikan-Killiany
+regions, with brainchop's DKatlas network. It takes about 2 s on an OpenCL GPU, or
+about 30 s on the CPU. Its weights are built into siamize.
+
+```bash
+# labels.nii.gz and labels_dk.nii.gz (1..34 left, 35..68 right, 0 elsewhere)
+siamize -i T1w.nii.gz -o labels.nii.gz --parcel dk
+
+# one file: cortical GM becomes 100 + the region (101..134 left, 135..168 right)
+siamize -i T1w.nii.gz -o labels.nii.gz --parcel-merge
+```
+
+It applies to label maps, not to `--tpm`. `--parcel-weights FILE` uses other DKatlas
+weights.
+
+### Several GPUs
+
+A mask of 0s and 1s after `-G` runs one scan on several GPUs. Digit *i* stands for the
+device `-G i` (from `--list-gpu`); in the ONNX Runtime builds it is CUDA device *i* - 1.
+
+```bash
+siamize -i T1w.nii.gz -o labels.nii.gz -G 11          # devices 1 and 2
+siamize -i T1w.nii.gz -o labels.nii.gz -G 0101        # devices 2 and 4
+siamize -i T1w.nii.gz -o labels.nii.gz -G 11 -W 2,1   # device 1 takes 2/3 of the tiles
+```
+
+Without `-W`, the devices take tiles from one queue, so a faster one does more of them.
 
 ### SIAM v0.4 (`--siam 0.4`)
 
@@ -776,8 +852,9 @@ cost more accuracy than with v0.3 (160x160x128: 98.9 %), so siamize keeps
 the plans' patches on any GPU with >= 7 GB.
 
 **Speed** (kwong, 256x256x128 at 1x1x1.33 mm, end to end, warm runs; MNN
-OpenCL with fp16 weights unless noted; TITAN V = bixi's second card, on a
-PCIe x1 link):
+OpenCL with fp16 weights unless noted; the TITAN V is on a PCIe x1 link).
+These were measured before the last optimizations of v0.4.0, which make one MNN fold
+1.4 to 2.4 times faster ([current times](#mnn-opencl-v040)):
 
 | GPU | v0.3 fold 0 | v0.4 `--lowres` fold 0 | v0.4 cascade fold 0 | v0.4 cascade 5 folds |
 |---|---|---|---|---|
@@ -823,6 +900,9 @@ the OpenCL ICD at runtime; the ORT binary ships alongside its CUDA EP libs.
 ```bash
 docker pull openjdata/siamize:v2026.6     # https://hub.docker.com/r/openjdata/siamize
 ```
+
+`v2026.6` contains siamize v0.2.0. For the options added in v0.4.0 (`--siam 0.4`,
+`--parcel`, several GPUs), build the image from source as below.
 
 The Run examples below use `openjdata/siamize:v2026.6`; if you build locally
 (next section) the image is just `siamize:v2026.6` — substitute accordingly.
@@ -876,12 +956,12 @@ docker run --rm -v "$PWD":/data -v siamize-cache:/cache \
     --entrypoint siamize-opencl openjdata/siamize:v2026.6 \
     -i /data/in.nii.gz -o /data/labels.nii.gz -M 0 -c cpu              # MNN CPU
 
-# 4D tissue-probability map (float32 softmax) instead of a labelmap:
+# 4D tissue-probability map instead of a labelmap:
 docker run --rm --gpus all -v "$PWD":/data -v siamize-cache:/cache \
     openjdata/siamize:v2026.6 \
     -i /data/in.nii.gz -o /data/tpm.nii.gz -M 0,1,2,3,4 -c cuda --tpm
 
-# SPM12-style 6-class output (GM, WM, CSF, Bone, Soft, Air):
+# SPM12's 6 tissues:
 docker run --rm --gpus all -v "$PWD":/data -v siamize-cache:/cache \
     openjdata/siamize:v2026.6 \
     -i /data/in.nii.gz -o /data/spm.nii.gz -M 0 -c cuda -C spm
@@ -986,14 +1066,20 @@ siamize('in.nii.gz', 'lab.nii.gz', 0:4, 'compute', 'cuda', 'gpu', 1);
 % CoreML EP (Apple Silicon; needs MEX built via `make coremlmex` / coremloct):
 siamize('in.nii.gz', 'lab.nii.gz', 0, 'compute', 'coreml');
 
+% SIAM v0.4 (add 'lowres', 1 for its 1 mm stage only):
+siamize('input.nii.gz', 'labels.nii.gz', 0, 'siam', 0.4);
+
+% Desikan-Killiany cortical regions, as a second output:
+[nii_out, dk] = siamize('input.nii.gz', 0, 'parcel', 'dk');
+
 % TPM mode: nii_out.NIFTIData becomes 4D single (float32) [X, Y, Z, 18]:
 nii_tpm = siamize('input.nii.gz', 0:4, 'tpm', true, 'tpm_t', 1.5);
 siamize('input.nii.gz', 'tpm.nii.gz', 0:4, 'tpm', true);  % save TPM to disk
 
-% SPM12-style 6-class output (GM, WM, CSF, Bone, Soft, Air):
+% SPM12's 6 tissues (0 Air, 1 GM, 2 WM, 3 CSF, 4 Bone, 5 Soft):
 siamize('input.nii.gz', 'spm.nii.gz', 0, 'classes', 'spm');
 
-% Upsample mode: save at the network's 0.75 mm grid instead of the input grid.
+% Upsample mode: save at the network's own grid (0.75 mm for v0.3) instead of the input grid.
 siamize('input.nii.gz', 'pred_hires.nii.gz', 0, 'upsample', true);
 ```
 
@@ -1018,7 +1104,7 @@ make mex-test
 # equivalent: octave-cli --no-gui --eval "cd matlab/tests; run_tests('--exit')"
 ```
 
-30 unit tests that stub the underlying MEX so they run in under a
+37 unit tests that stub the underlying MEX so they run in under a
 second and require no ORT or weight files. They cover argument-form
 dispatch, default-affine math, model-spec parsing, file-in/file-out
 across the four extensions, source-header preservation, and the error
@@ -1040,8 +1126,7 @@ tpm = siamize.segment("t1.bnii", range(5), tpm=True)["NIFTIData"]   # float32 (X
 `siamize.segment()` follows `matlab/siamize.m`: the same inputs (a file, a jnifti, or an array and
 its affine), `outputfile` and models arguments, options (`compute`, `gpu` 0-based, `classes='spm'`,
 `tpm`, `upsample`, `parcel`, ..., case-insensitive), and outputs (a jnifti with the input's header
-and the LabelTable, plus `dk` with `parcel='dk'`). Files go through jdata. On the kwong scan (TITAN V) it returns the CLI's labels exactly, at the
-CLI's speed: 7.5 s for v0.3 and 19.2 s for the v0.4 cascade.
+and the LabelTable, plus `dk` with `parcel='dk'`). Files go through jdata. It returns the CLI's labels exactly, at the CLI's speed.
 
 To build it from a checkout, run `pip install .`. A missing `third_party/mnn` is built first with
 `scripts/fetch_mnn.sh`, which takes about 15-20 minutes. The wheels are built by
@@ -1077,7 +1162,7 @@ src/  +  CMakeLists.txt # C++ standalone with ONNX Runtime, uses .onnx from (2)
 | `matlab/siamex.mex` (Octave MEX, dynamic libstdc++) | ~200 KB |
 | `matlab/siamex.mexa64` (MATLAB MEX, static libstdc++) | ~3-4 MB |
 | `libonnxruntime.so.1.26.0` | 23 MB |
-| One fold `.onnx` (fp16) | 270 MB |
+| One SIAM v0.3 fold, `.onnx` or `.mnn` (fp16) | 270-283 MB |
 | Five folds | 1.35 GB |
 | **Single-fold deployable bundle** | **≈295 MB** |
 
@@ -1139,6 +1224,23 @@ Locally tested: Linux x86_64. macOS / Windows are exercised by CI (see
 `.github/workflows/ci.yml`); please open an issue if a host setup breaks.
 
 ## Performance
+
+### MNN OpenCL, v0.4.0
+
+One scan (256x256x128), one fold, end to end. "Before" is the development version just
+before the last optimizations of v0.4.0:
+
+| GPU | SIAM v0.3, before | SIAM v0.3 | SIAM v0.4, before | SIAM v0.4 |
+|---|---|---|---|---|
+| RTX 5090 | 3.1 s | **1.3 s** | 6.1 s | **4.3 s** |
+| RTX 4090 | 2.9 s | **1.8 s** | 7.2 s | **5.1 s** |
+| RTX 3090 | 4.4 s | **2.4 s** | 11.9 s | **7.5 s** |
+| RTX 2080 SUPER | 7.7 s | **4.2 s** | 24.7 s | **15.5 s** |
+
+All five SIAM v0.3 folds take 10.6 s on a TITAN V (30 s before). Windows (MSVC) builds
+gain less: they do not have the graph optimization or the sum over folds on the GPU.
+
+The sections below were measured with earlier versions, on another scan.
 
 All measurements use the bundled `tests/sub-01_T1w.nii.gz` (160×192×192,
 1.0/1.333/1.333 mm) running siamize's 5-fold ensemble with `models/fold_*_fp16.onnx`.
@@ -1264,9 +1366,9 @@ covered by a separate smoke-test job.
 | `ort` (default) | `none` (default) | `cpu` | any CPU | always available |
 | `ort` | `cuda` | `cuda` | NVIDIA via ORT CUDA EP | CI: Linux + Windows builds |
 | `ort` | `tensorrt` | `tensorrt` | NVIDIA via ORT TensorRT EP (+ CUDA fallback) | opt-in build |
-| `ort` | `coreml` | `coreml` | Apple Silicon CPU + Metal GPU + ANE via ORT CoreML EP | CI: macos-14 build |
+| `ort` | `coreml` | `coreml` | Apple Silicon CPU + Metal GPU + ANE via ORT CoreML EP | CI: macos-15 build |
 | `mnn` | (n/a — picked at runtime) | `cpu` | any CPU | vendor-neutral path |
-| `mnn` | | `opencl` | any OpenCL 1.2+ GPU (NVIDIA, AMD, Intel, Mali, Adreno) | shipped, see [MNN section](#optional-mnn-backend-vendor-neutral-gpu) |
+| `mnn` | | `opencl` | any OpenCL 1.2+ GPU (NVIDIA, AMD, Intel, Mali, Adreno) | shipped, see [MNN section](#mnn--opencl-backend-recommended-for-gpus) |
 | `mnn` | | `vulkan` | any Vulkan 1.1 GPU (NVIDIA, AMD, Intel, Mali, Adreno) | `MNN_VULKAN=1 scripts/fetch_mnn.sh`, see [Vulkan](#vulkan) |
 | `mnn` | | `metal` | Apple Metal GPU (if MNN was built with `MNN_METAL=ON`) | build-flag opt-in |
 
@@ -1345,7 +1447,7 @@ reference `siamize`:
 
 ```bibtex
 @software{siamize,
-  title  = {siamize: native C++/ONNX port of SIAM v0.3 brain segmentation},
+  title  = {siamize: native C++ port of SIAM full-head MRI/CT segmentation},
   author = {Fang, Qianqian},
   year   = {2026},
   url    = {https://github.com/NeuroJSON/siamize}
@@ -1356,9 +1458,10 @@ This is **secondary** — please always cite the SIAM paper above first.
 
 ## Credits
 
-`siamize` is a port of [**SIAM v0.3**](https://github.com/romainVala/SIAM)
+`siamize` is a port of [**SIAM**](https://github.com/romainVala/SIAM)
 by Valabregue, Khemir, Bardinet, Rousseau, Auzias & Dorent (2026), and reuses
-the published SIAM v0.3 weights without modification.
+the published SIAM weights, converted to fp16. `--parcel dk` uses the DKatlas network of
+[brainchop](https://github.com/neuroneural/brainchop).
 
 ### Bundled third-party code
 
@@ -1397,9 +1500,8 @@ the published SIAM v0.3 weights without modification.
   stringified integer label IDs, each entry holding `Label` +
   `RGBA`) to attach anatomical names + per-tissue colors to the
   `.jnii` / `.bnii` labelmap output at
-  `NIFTIHeader._DataInfo_.LabelTable`. Two presets are emitted: the
-  full SIAM v0.3 18-class dictionary, and the SPM12 6-class TPM
-  dictionary when `--classes spm` is set.
+  `NIFTIHeader._DataInfo_.LabelTable`, for SIAM v0.3's 18 classes,
+  v0.4's 9 classes, or SPM12's 6 tissues when `--classes spm` is set.
 
 ### Test data
 

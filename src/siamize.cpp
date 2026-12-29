@@ -1,5 +1,5 @@
 /***************************************************************************//**
-**  \mainpage siamize - native C++/ONNX port of SIAM v0.3 brain segmentation
+**  \mainpage siamize - native C++ port of SIAM full-head MRI/CT segmentation
 **
 **  \author    Qianqian Fang <q.fang at neu.edu>
 **  \copyright Qianqian Fang, 2026
@@ -633,7 +633,7 @@ std::string expand_fold_shortcut(const std::string& tok, const std::string& stag
 */
 void usage(const char* exe) {
     std::fprintf(stderr,
-                 "[siamize]  v0.4.0 (Agate)  Native C++ port of SIAM v0.3 / v0.4 full-head segmentation\n"
+                 "[siamize]  v0.4.0 (Beryl)  Native C++ port of SIAM full-head MRI/CT segmentation\n"
                  "           URL: https://github.com/NeuroJSON/siamize, Author: Qianqian Fang\n"
                  "\n"
                  "Usage: %s -i input.nii(.gz) -o output.nii.gz [-M 0,1,2,3,4] [-c auto] [-G 0] [-t N] [-v]\n"
@@ -1893,7 +1893,7 @@ int SIAMIZE_CLI_MAIN(int argc, char** argv) {
     // Verbose header line: prints once at the start of the run so the
     // following [tag] lines have an unmistakable anchor at the top.
     siam::log_tag("siamize",
-                  "v0.4.0 (Agate)  device=%s  threads=%d%s  format=%s%s%s%s%s%s%s",
+                  "v0.4.0 (Beryl)  device=%s  threads=%d%s  format=%s%s%s%s%s%s%s",
                   device.c_str(), threads,
                   threads_auto ? " (auto)" : "",
                   out_format.c_str(),

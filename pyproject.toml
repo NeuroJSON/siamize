@@ -5,7 +5,7 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "siamize"
 dynamic = ["version"]
-description = "SIAM head and brain MRI segmentation in native C++: OpenCL GPU (any vendor) or CPU through MNN, SIAM v0.3 and the v0.4 cascade"
+description = "SIAM full-head MRI/CT segmentation in native C++: OpenCL GPU (any vendor) or CPU through MNN"
 readme = "python/README.md"
 requires-python = ">=3.9"
 license = { text = "Apache-2.0" }

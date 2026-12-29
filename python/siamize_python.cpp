@@ -426,7 +426,7 @@ int cli(const std::vector<std::string>& args) {
 }  // namespace
 
 PYBIND11_MODULE(_siamize, m) {
-    m.doc() = "siamize native extension: SIAM head/brain MRI segmentation (see the siamize package)";
+    m.doc() = "siamize native extension: SIAM full-head MRI/CT segmentation (see the siamize package)";
     m.attr("__version__") = SIAMIZE_VERSION_STR;
     m.def("backend", [] {
         return std::string(siam::backend_name());

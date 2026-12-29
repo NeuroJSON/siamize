@@ -1,4 +1,4 @@
-"""siamize: SIAM head and brain MRI segmentation, native C++ on MNN (OpenCL GPU / CPU)
+"""siamize: SIAM full-head MRI/CT segmentation, native C++ on MNN (OpenCL GPU / CPU)
 
 A Python port of siamize's pipeline (the same code as its command line program
 and MATLAB/Octave MEX): reorient, crop, z-score and resample the volume, run

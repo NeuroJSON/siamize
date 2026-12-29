@@ -1,6 +1,6 @@
-# siamize v0.4.0
+# siamize v0.4.0 (Beryl)
 
-*native C++ port of SIAM v0.3 and v0.4 brain/head MRI segmentation*
+*native C++ port of SIAM full-head MRI/CT segmentation*
 
 * **Copyright**: (C) Qianqian Fang (2026) \<q.fang at neu.edu>
 * **License**: Apache License, Version 2.0

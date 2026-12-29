@@ -46,6 +46,6 @@ repository-code: "https://github.com/NeuroJSON/siamize"
 url: "https://github.com/NeuroJSON/siamize"
 license: Apache-2.0
 abstract: >-
-  Native C++ / ONNX Runtime port of SIAM v0.3 head and brain MRI tissue
+  Native C++ port of SIAM full-head MRI/CT tissue
   segmentation, runnable without PyTorch, nnU-Net, or torchio at deployment
   time.

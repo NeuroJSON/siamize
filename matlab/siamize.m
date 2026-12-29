@@ -1,5 +1,5 @@
 function [nii, dk] = siamize(varargin)
-% SIAMIZE  Run SIAM v0.3 head/brain MRI segmentation on a NIfTI volume.
+% SIAMIZE  Run SIAM full-head MRI/CT segmentation on a NIfTI volume.
 %
 %   labels = siamize(input)
 %   labels = siamize(input, outputfile)
@@ -91,8 +91,17 @@ function [nii, dk] = siamize(varargin)
 %                                      min(hardware_concurrency, 16). The
 %                                      16-thread cap matches the CLI; pass
 %                                      an explicit count to override.
-%               'patch'               [pz, py, px] (default [256 256 192])
-%               'spacing'             double mm (default 0.75)
+%               'siam'                0.3 (default, 18 classes) or 0.4 (9
+%                                      classes: a 1 mm stage, then a 0.5 mm
+%                                      stage). Mirrors the CLI's --siam.
+%               'lowres'              logical (default false). With 'siam',
+%                                      0.4: the 1 mm stage only.
+%               'models_lowres'       with 'siam', 0.4: the 1 mm stage's
+%                                      models (default: matching `models`)
+%               'patch'               [pz, py, px] (default [256 256 192];
+%                                      SIAM v0.4: [192 192 192])
+%               'spacing'             double mm (default 0.75; SIAM v0.4:
+%                                      0.5, or 1.0 with 'lowres')
 %               'classes'             int or char (default 18). Pass an integer
 %                                      to drive a non-SIAM model with that many
 %                                      output channels. Pass 'spm' to remap
@@ -121,7 +130,7 @@ function [nii, dk] = siamize(varargin)
 %                                      except 'patch') when available RAM
 %                                      < 14 GB or VRAM < 12 GB, so the
 %                                      defaults never break inference.
-%               'verbose'             logical (default false)
+%               'verbose'             logical (default true)
 %
 %            CUDA EP tuning (only used when compute involves CUDA,
 %            see the CLI flags --cudnn-* for the same knobs):
